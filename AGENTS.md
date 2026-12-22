@@ -22,7 +22,7 @@ SkyPilot AI is a real-time multimodal computer-use AI agent for **Windows 11** b
 - **Screen Perception (`vision` extra — active in `.venv`)**: `mss`, `opencv-python`
 - **Voice Perception (`voice` extra — active in `.venv`)**: `sounddevice`, `faster-whisper`, `webrtcvad-wheels` (CPU `int8` fallback required; CUDA optional)
 - **Multimodal AI (`ai` extra — active in `.venv`)**: `google-genai` (`3.12.0`)
-- **Desktop Automation (optional `automation` extra)**: `pyautogui`
+- **Desktop Automation (`automation` extra — active in `.venv`)**: `pyautogui` (`0.9.54`, `FAILSAFE=True` mandatory)
 - **QA & Tooling**: `pytest`, `pytest-asyncio`, `pytest-mock`, `ruff`, `git`
 
 ---
@@ -77,8 +77,9 @@ docs/              # ARCHITECTURE.md, DEVELOPMENT.md, SECURITY.md
 - `EXECUTION_ENABLED` must default to `false`.
 - `REQUIRE_ACTION_CONFIRMATION` must default to `true`.
 - Never execute AI-generated shell commands or arbitrary `eval`/`exec` Python code.
-- Every desktop action must validate against `ComputerCommand` (Pydantic `extra="forbid"`) and `ActionValidator` (allowlist, screen dimensions, command age, intent version, emergency stop, confirmation gate).
-- Always provide an emergency stop path (`Orchestrator.emergency_stop`) that releases held mouse buttons and modifier keys.
+- Every desktop action must validate against `ComputerCommand` (Pydantic `extra="forbid"`), `ActionValidator` (allowlist, key/text safety, screen dimensions, command age, intent version, emergency stop, confirmation gate), and `CoordinateMapper` (rejecting uncertain DPI/aspect mappings).
+- Never disable `pyautogui.FAILSAFE`; keep `pyautogui.FAILSAFE = True` before every live dispatch, run automation sequentially on a single dedicated worker thread, and release held modifiers/buttons in `finally` blocks.
+- Always provide an emergency stop path (`EmergencyStopController` / `Orchestrator.emergency_stop`) independent of any GUI event loop.
 
 ---
 

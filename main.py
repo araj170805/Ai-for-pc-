@@ -9,10 +9,12 @@ import sys
 import time
 from collections.abc import Sequence
 
-from app.core.config import AppSettings, ConfigurationError, load_settings
+from app.core.config import ActionType, AppSettings, ConfigurationError, load_settings
 from app.core.events import AsyncEventBus, LatestFrameBuffer, ScreenFrame, TranscriptEvent
 from app.core.orchestrator import Orchestrator
 from app.core.state import SessionBudgetLimiter, SharedState
+from app.execution.controller import ExecutionController
+from app.intelligence.commands import CommandBatch, ComputerCommand, Coordinates, ScrollDirection
 from app.intelligence.intent import IntentManager
 from app.monitoring.logger import configure_logging
 from app.monitoring.metrics import MetricsCollector
@@ -55,6 +57,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--listen-demo",
         action="store_true",
         help="Run local AudioObserver live demo (prompts for explicit mic activation).",
+    )
+    parser.add_argument(
+        "--execute-dry-run",
+        action="store_true",
+        help="Validate a sample CommandBatch through ExecutionController in dry-run mode.",
     )
     parser.add_argument(
         "--activate-mic",
@@ -247,6 +254,65 @@ async def _run_listen_demo(
     return 0
 
 
+async def _run_execute_dry_run(settings: AppSettings) -> int:
+    """Validate sample desktop commands in dry-run mode without moving mouse/keyboard."""
+    metrics = MetricsCollector(enabled=True)
+    controller = ExecutionController(settings=settings, metrics=metrics)
+    try:
+        sample_batch = CommandBatch(
+            intent_version=1,
+            explanation="Dry-run verification batch (no OS input).",
+            commands=[
+                ComputerCommand(
+                    action=ActionType.CLICK,
+                    coordinates=Coordinates(x=200, y=200),
+                    reasoning_summary="Dry-run pointer bounds check",
+                    intent_version=1,
+                ),
+                ComputerCommand(
+                    action=ActionType.SCROLL,
+                    scroll_direction=ScrollDirection.DOWN,
+                    scroll_amount=120,
+                    reasoning_summary="Dry-run scroll bounds check",
+                    intent_version=1,
+                ),
+            ],
+        )
+        report = await controller.execute_batch(
+            sample_batch,
+            current_intent_version=1,
+            screen_dimensions=(1920, 1080),
+            confirmed=True,
+            dry_run=True,
+        )
+        print(
+            json.dumps(
+                {
+                    "mode": "execute_dry_run",
+                    "execution_enabled": settings.execution_enabled,
+                    "dry_run_count": report.dry_run_count,
+                    "rejected_count": report.rejected_count,
+                    "executed_count": report.executed_count,
+                    "results": [
+                        {
+                            "command_id": r.command_id,
+                            "action": r.action.value,
+                            "status": r.status.value,
+                            "mapped_x": r.mapped_x,
+                            "mapped_y": r.mapped_y,
+                            "validation_latency_ms": round(r.validation_latency_ms, 4),
+                        }
+                        for r in report.results
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return 0
+    finally:
+        controller.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Load configuration, validate safety boundaries, and dispatch CLI command."""
     parser = build_parser()
@@ -294,6 +360,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         except KeyboardInterrupt:
             print("\nVoice perception demo interrupted by user; microphone disabled.")
             return 0
+
+    if args.execute_dry_run:
+        return asyncio.run(_run_execute_dry_run(settings))
 
     return asyncio.run(_run_foundation(settings, json_logs=args.json_logs))
 

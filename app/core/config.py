@@ -283,6 +283,24 @@ class AppSettings(BaseSettings):
         le=60000,
         validation_alias="MAX_COMMAND_AGE_MS",
     )
+    execution_pause_seconds: float = Field(
+        default=0.05,
+        ge=0.0,
+        le=2.0,
+        validation_alias="EXECUTION_PAUSE_SECONDS",
+    )
+    execution_max_type_length: int = Field(
+        default=500,
+        ge=1,
+        le=500,
+        validation_alias="EXECUTION_MAX_TYPE_LENGTH",
+    )
+    execution_emergency_hotkey: str = Field(
+        default="ctrl+alt+shift+escape",
+        min_length=1,
+        max_length=64,
+        validation_alias="EXECUTION_EMERGENCY_HOTKEY",
+    )
     allowed_actions: Annotated[tuple[ActionType, ...], NoDecode] = Field(
         default=(
             ActionType.CLICK,
@@ -429,6 +447,9 @@ class AppSettings(BaseSettings):
             "execution_enabled": self.execution_enabled,
             "require_action_confirmation": self.require_action_confirmation,
             "max_command_age_ms": self.max_command_age_ms,
+            "execution_pause_seconds": self.execution_pause_seconds,
+            "execution_max_type_length": self.execution_max_type_length,
+            "execution_emergency_hotkey": self.execution_emergency_hotkey,
             "allowed_actions": [action.value for action in self.allowed_actions],
             "screen_monitor_index": self.screen_monitor_index,
             "screen_capture_fps": self.screen_capture_fps,

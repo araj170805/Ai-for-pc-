@@ -54,6 +54,9 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         "EXECUTION_ENABLED",
         "REQUIRE_ACTION_CONFIRMATION",
         "MAX_COMMAND_AGE_MS",
+        "EXECUTION_PAUSE_SECONDS",
+        "EXECUTION_MAX_TYPE_LENGTH",
+        "EXECUTION_EMERGENCY_HOTKEY",
         "ALLOWED_ACTIONS",
         "BENCHMARK_ENABLED",
     )

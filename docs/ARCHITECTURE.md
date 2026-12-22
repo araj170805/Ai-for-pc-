@@ -4,8 +4,8 @@
 
 This document clearly distinguishes what is **IMPLEMENTED** in the current foundation versus what is **PLANNED** for upcoming milestones:
 
-- **IMPLEMENTED**: Configuration & secret validation (`app/core/config.py`), latest-frame-wins & bounded event buffers (`app/core/events.py`), shared async state / intent versioning / session budget limiter (`app/core/state.py`), orchestrator lifecycle & emergency stop (`app/core/orchestrator.py`), **Phase 1 local screen perception (`app/perception/screen.py`)**, **Phase 2 local voice perception (`app/perception/audio.py` + `app/perception/vad.py`)**, **Phase 3 budget-guarded Gemini intelligence (`app/intelligence/gemini.py` + `app/intelligence/commands.py`)**, pre-execution safety validator (`app/execution/validator.py`), secret-redacting logger & `perf_counter`/`perf_counter_ns` metrics (`app/monitoring/`).
-- **PLANNED**: Full 4-loop integration in `Orchestrator` (`_observe_loop`, `_listen_loop`, `_infer_loop`, `_execute_loop`) and live `PyAutoGUI` mouse/keyboard dispatch (`MouseExecutor.execute`, `KeyboardExecutor.execute`).
+- **IMPLEMENTED**: Configuration & secret validation (`app/core/config.py`), latest-frame-wins & bounded event buffers (`app/core/events.py`), shared async state / intent versioning / session budget limiter (`app/core/state.py`), orchestrator lifecycle & emergency stop (`app/core/orchestrator.py`), **Phase 1 local screen perception (`app/perception/screen.py`)**, **Phase 2 local voice perception (`app/perception/audio.py` + `app/perception/vad.py`)**, **Phase 3 budget-guarded Gemini intelligence (`app/intelligence/gemini.py` + `app/intelligence/commands.py`)**, **Phase 4 safe desktop execution (`app/execution/controller.py`, `coordinates.py`, `validator.py`, `mouse.py`, `keyboard.py`, `emergency.py`, `results.py`)**, secret-redacting logger & `perf_counter`/`perf_counter_ns` metrics (`app/monitoring/`).
+- **PLANNED**: Full 4-loop integration in `Orchestrator` (`_observe_loop`, `_listen_loop`, `_infer_loop`, `_execute_loop`).
 
 ---
 
@@ -27,7 +27,7 @@ flowchart TD
 
     Shared -->|"Current intent_version & screen_dimensions"| Validate
     Validate -->|"Approved ComputerCommand"| Execute["EXECUTE Loop (Mouse / Keyboard Executors)"]
-    Execute -->|"PLANNED: PyAutoGUI Dispatch"| Desktop["Windows 11 Input Events"]
+    Execute -->|"IMPLEMENTED (Mock-Tested): PyAutoGUI FAILSAFE=True"| Desktop["Windows 11 Input Events"]
 
     Emergency["Emergency Stop / Interruption"] -->|"IMPLEMENTED: emergency_stop_event"| Shared
     Emergency -->|"IMPLEMENTED: release held inputs"| Execute
@@ -48,8 +48,8 @@ flowchart TD
 | `app/intelligence/commands.py` | IMPLEMENTED | Strict Pydantic v2 `ComputerCommand` (`extra="forbid"`) and `CommandBatch` schemas. |
 | `app/intelligence/intent.py` | IMPLEMENTED | Updates `intent_version` on new instructions and checks whether prior versions are superseded. |
 | `app/intelligence/gemini.py` | IMPLEMENTED | Lazy `google-genai` (`3.12.0`) client, `prepare_screen_frame_for_api`, atomic `SessionBudgetLimiter` reservation, duplicate suppression, bounded transient retries with jitter, mid-flight stale rejection, and `usage_metadata` extraction (verified with mocked SDK). |
-| `app/execution/validator.py` | IMPLEMENTED | Enforces execution flag, emergency stop, allowlist, intent version, command age, screen bounds, and confirmation gate. |
-| `app/execution/mouse.py` / `keyboard.py` | BOUNDARY + SAFETY | Validation gating and `emergency_release()` implemented; PyAutoGUI dispatch planned. |
+| `app/execution/validator.py` & `coordinates.py` | IMPLEMENTED | Independent 8-gate safety firewall (`EXECUTION_ENABLED`, emergency stop, allowlist, intent version, command age, key/text validation, DPI/bounds certainty, confirmation). |
+| `app/execution/controller.py`, `mouse.py`, `keyboard.py`, `emergency.py`, `results.py` | IMPLEMENTED | Sequential `ThreadPoolExecutor(max_workers=1)` PyAutoGUI (`FAILSAFE=True`) dispatch, guaranteed modifier/button `finally` release, dry-run mode, `ExecutionResult` reporting, and non-GUI Win32 emergency hotkey monitor. |
 | `app/monitoring/logger.py` / `metrics.py` | IMPLEMENTED | Secret-redacting formatter/filter, JSON logging, `perf_counter` stage latency tracking, real event counters. |
 
 ---

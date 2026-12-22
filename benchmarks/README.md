@@ -71,9 +71,26 @@
 - **Pydantic Validation (`GeminiStructuredOutput` -> `CommandBatch`)**: `avg=0.0340 ms`, `p50=0.0292 ms`, `p95=0.0484 ms`
 - **Real Gemini API Network Latency**: **NOT MEASURED** (zero live API calls executed)
 
+## Desktop Execution Validation & Mocked Dispatch Benchmark (`benchmarks/execution_benchmark.py`)
+
+`benchmarks/execution_benchmark.py` measures real `time.perf_counter_ns()` latencies for `ActionValidator`, `CoordinateMapper`, mocked `PyAutoGUI` dispatch on the single-thread worker, and end-to-end `ExecutionController.execute_command()` processing (**zero real OS mouse/keyboard input**).
+
+### Command
+
+```powershell
+.venv\Scripts\python.exe benchmarks/execution_benchmark.py --iterations 100
+```
+
+### Observed Measurements (2026-12-22, Windows 11, Mocked PyAutoGUI, 100 Iterations)
+
+- **Validation Latency (`ActionValidator` + `CoordinateMapper`)**: `avg=0.0090 ms`, `p50=0.0083 ms`, `p95=0.0133 ms`, `max=0.0272 ms`
+- **Mocked Dispatch Latency (worker thread handoff + mocked click)**: `avg=0.2052 ms`, `p50=0.1774 ms`, `p95=0.2694 ms`, `max=1.1644 ms`
+- **End-to-End `execute_command` Latency**: `avg=0.2169 ms`, `p50=0.1889 ms`, `p95=0.2913 ms`, `max=1.1987 ms`
+- **Real OS Automation Latency**: **NOT MEASURED** (mocked PyAutoGUI used)
+
 ## Planned Benchmarks for Future Phases
 
 1. **Local Whisper Transcription Latency (`LISTEN` Hardware STT)**: End-of-speech to final transcript latency (ms) on real voice utterances for CPU (`int8`) vs CUDA (`float16`).
-2. **Validation Gate Latency (`EXECUTE`)**: `ComputerCommand` + `ActionValidator` timing under stale-version and expired-age cases.
+2. **Full 4-Loop End-to-End Latency**: Combined `OBSERVE` + `LISTEN` + `INFER` + `EXECUTE` lifecycle latency inside `Orchestrator`.
 
 > **Engineering Rule**: Never commit synthetic, extrapolated, or fabricated hardware benchmark numbers. Every hardware metric must come from an executed `--mode hardware` run.

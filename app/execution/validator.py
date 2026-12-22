@@ -6,7 +6,13 @@ import time
 from dataclasses import dataclass
 
 from app.core.config import ActionType, AppSettings
-from app.intelligence.commands import ComputerCommand
+from app.execution.coordinates import (
+    CoordinateMapper,
+    CoordinateMappingError,
+    MappedCoordinates,
+    MonitorGeometry,
+)
+from app.intelligence.commands import ComputerCommand, validate_key_specification
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,13 +22,20 @@ class ValidationResult:
     is_valid: bool
     rejection_reason: str | None = None
     requires_confirmation: bool = False
+    mapped_coordinates: MappedCoordinates | None = None
 
 
 class ActionValidator:
-    """Validates allowlist, age, intent version, screen bounds, and safety gates."""
+    """Validates allowlist, age, intent version, key/text safety, bounds, and confirmation."""
 
-    def __init__(self, settings: AppSettings) -> None:
+    def __init__(
+        self,
+        settings: AppSettings,
+        *,
+        coordinate_mapper: CoordinateMapper | None = None,
+    ) -> None:
         self.settings = settings
+        self.coordinate_mapper = coordinate_mapper or CoordinateMapper()
 
     def validate(
         self,
@@ -33,12 +46,14 @@ class ActionValidator:
         emergency_stopped: bool = False,
         now: float | None = None,
         confirmed: bool = False,
+        dry_run: bool = False,
+        monitor_geometry: MonitorGeometry | None = None,
     ) -> ValidationResult:
         """Run all safety checks before dispatching a command to Windows desktop."""
         if emergency_stopped:
             return ValidationResult(is_valid=False, rejection_reason="emergency_stop_active")
 
-        if not self.settings.execution_enabled:
+        if not dry_run and not self.settings.execution_enabled:
             return ValidationResult(is_valid=False, rejection_reason="execution_disabled")
 
         if command.action not in self.settings.allowed_actions:
@@ -56,19 +71,47 @@ class ActionValidator:
         if age_ms > self.settings.max_command_age_ms:
             return ValidationResult(is_valid=False, rejection_reason="command_expired")
 
+        mapped: MappedCoordinates | None = None
         if command.action in (ActionType.CLICK, ActionType.DOUBLE_CLICK):
-            if screen_dimensions is None:
-                return ValidationResult(
-                    is_valid=False,
-                    rejection_reason="screen_dimensions_unknown",
+            if command.x is None or command.y is None:
+                return ValidationResult(is_valid=False, rejection_reason="missing_coordinates")
+            try:
+                mapped = self.coordinate_mapper.map_coordinates(
+                    x=command.x,
+                    y=command.y,
+                    screen_dimensions=screen_dimensions,
+                    monitor_geometry=monitor_geometry,
                 )
-            width, height = screen_dimensions
-            assert command.x is not None and command.y is not None
-            if not (0 <= command.x < width and 0 <= command.y < height):
+            except CoordinateMappingError as exc:
+                return ValidationResult(is_valid=False, rejection_reason=exc.reason)
+
+        if command.action == ActionType.TYPE:
+            if not command.text:
+                return ValidationResult(is_valid=False, rejection_reason="empty_type_text")
+            if "\x00" in command.text:
                 return ValidationResult(
-                    is_valid=False,
-                    rejection_reason="coordinates_out_of_bounds",
+                    is_valid=False, rejection_reason="invalid_control_character"
                 )
+            if len(command.text) > self.settings.execution_max_type_length:
+                return ValidationResult(is_valid=False, rejection_reason="type_text_too_long")
+
+        if command.action == ActionType.PRESS_KEY:
+            if not command.key:
+                return ValidationResult(is_valid=False, rejection_reason="missing_key_spec")
+            try:
+                validate_key_specification(command.key)
+            except ValueError:
+                return ValidationResult(is_valid=False, rejection_reason="disallowed_key_spec")
+
+        if command.action == ActionType.SCROLL and (
+            command.scroll_amount is None or command.scroll_amount == 0
+        ):
+            return ValidationResult(is_valid=False, rejection_reason="invalid_scroll_amount")
+
+        if command.action == ActionType.WAIT and (
+            command.wait_ms is None or not (50 <= command.wait_ms <= 10000)
+        ):
+            return ValidationResult(is_valid=False, rejection_reason="invalid_wait_duration")
 
         needs_confirmation = (
             self.settings.require_action_confirmation or command.requires_confirmation
@@ -78,9 +121,14 @@ class ActionValidator:
                 is_valid=False,
                 rejection_reason="confirmation_required",
                 requires_confirmation=True,
+                mapped_coordinates=mapped,
             )
 
-        return ValidationResult(is_valid=True, requires_confirmation=needs_confirmation)
+        return ValidationResult(
+            is_valid=True,
+            requires_confirmation=needs_confirmation,
+            mapped_coordinates=mapped,
+        )
 
     def current_monotonic(self) -> float:
         """Return current monotonic timestamp for testability."""

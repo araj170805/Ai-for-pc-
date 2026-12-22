@@ -4,7 +4,7 @@
 
 SkyPilot AI is an asynchronous, safety-first Python engineering foundation for a desktop AI agent that observes the Windows 11 screen, listens to live voice instructions locally, reasons over desktop state with Google Gemini, and dispatches strictly validated mouse and keyboard actions.
 
-> **Current Milestone**: **Phase 1 (Screen Perception Engine)**, **Phase 2 (Local Voice Perception Engine)**, and **Phase 3 (Budget-Guarded Multimodal Gemini Intelligence Engine)** are `IMPLEMENTED` and `TESTED` locally with mocked/offline QA. PyAutoGUI desktop execution (`EXECUTE`) and full four-loop orchestration remain `PLANNED`.
+> **Current Milestone**: **Phase 1 (Screen Perception)**, **Phase 2 (Local Voice Perception)**, **Phase 3 (Budget-Guarded Gemini Intelligence)**, and **Phase 4 (Safe Windows Desktop Execution)** are `IMPLEMENTED` and `TESTED` with mocked/offline QA. Full four-loop orchestration inside `Orchestrator` remains `PLANNED`.
 
 ---
 
@@ -29,7 +29,7 @@ SkyPilot AI establishes a four-loop concurrent architecture (`OBSERVE`, `LISTEN`
 
 ## Core Features
 
-### Implemented in Phase 1 & Phase 2 (Screen + Voice Perception + Foundation)
+### Implemented in Phases 1–4 (Perception, Intelligence, Execution & Foundation)
 - **Local Screen Perception (`app/perception/screen.py`)**: `ScreenObserver` with Windows monitor selection, dedicated single-thread `mss.MSS()` GDI worker, `time.perf_counter_ns()` timestamps/latencies, monotonic `frame_id`, OpenCV BGRA->grayscale conversion, downsampled `absdiff` change detection (`UNCHANGED`, `MINOR`, `SIGNIFICANT`), duplicate-frame skipping, conditional JPEG encoding, and `LatestFrameBuffer` publishing.
 - **Local Voice Perception (`app/perception/audio.py`, `app/perception/vad.py`)**: `AudioObserver` requiring explicit activation (`AUDIO_ENABLED=true` or interactive/CLI opt-in), non-blocking `sounddevice.InputStream` capture, thread-safe bounded `AudioFrameBuffer` (drop-oldest on saturation), local VAD (`Silero ONNX` via `onnxruntime` primary / `webrtcvad` fallback), stateful `SpeechSegmenter` (pre-roll, min-speech, silence hysteresis, post-roll, max segment duration), lazy-loaded `faster-whisper` (`SpeechTranscriber` on CPU `int8` default or optional CUDA `float16` with automatic CPU fallback), hallucination/duplicate filtering, and `IntentManager` integration updating `SharedState.intent_version`.
 - **Live Local Demos (`main.py`)**:
@@ -42,11 +42,12 @@ SkyPilot AI establishes a four-loop concurrent architecture (`OBSERVE`, `LISTEN`
 - **Latest-Frame-Wins & Bounded Event Bus (`app/core/events.py`)**: Single-slot `LatestFrameBuffer` and bounded drop-oldest `AsyncEventBus`.
 - **Intent Versioning & Budget Guard (`app/core/state.py`)**: Thread/async-safe `SessionBudgetLimiter` enforcing session caps, per-minute sliding windows, cooldown intervals, and `(frame_hash, intent_version)` deduplication.
 - **Budget-Guarded Multimodal Gemini Intelligence (`app/intelligence/gemini.py`, `app/intelligence/commands.py`)**: `GeminiClient` using official `google-genai` (`3.12.0`) with lazy SDK initialization, `prepare_screen_frame_for_api()` resizing/JPEG optimization (skipping redundant JPEG re-encoding), `GeminiStructuredOutput` -> authoritative `CommandBatch` (`click`, `double_click`, `type`, `press_key`, `scroll`, `wait`), atomic `SessionBudgetLimiter` reservations, duplicate upload suppression, bounded transient retries with exponential backoff + jitter (no retries on `AUTH` or `QUOTA_EXCEEDED`), mid-flight `IntentManager` stale-response rejection, and real `usage_metadata` token recording.
+- **Safe Windows Desktop Execution (`app/execution/`)**: `ExecutionController` dispatches validated `CommandBatch` actions sequentially on a single dedicated worker thread with `pyautogui.FAILSAFE = True` enforced, DPI/multi-monitor `CoordinateMapper` uncertainty rejection, `ActionValidator` 8-gate safety checks, dry-run validation (`--execute-dry-run`), `ExecutionResult` / `BatchExecutionReport` auditing, and `EmergencyStopController` (non-GUI Win32 hotkey monitor + immediate task cancellation + button/modifier release). `EXECUTION_ENABLED=false` and `REQUIRE_ACTION_CONFIRMATION=true` remain default.
 - **Secret-Redacting Monitoring (`app/monitoring/`)**: `SecretRedactingFilter` log scrubbing, optional JSON logging, and `time.perf_counter()` / `time.perf_counter_ns()` stage metrics without fabricated token counts.
+- **Benchmarks (`benchmarks/screen_benchmark.py`, `benchmarks/audio_benchmark.py`, `benchmarks/gemini_benchmark.py`, `benchmarks/execution_benchmark.py`)**: Reproducible `time.perf_counter_ns()` benchmarks for screen capture, local VAD/buffering, mocked Gemini pipeline, and mocked desktop execution validation/dispatch.
 
 ### Planned for Upcoming Milestones
-- Live `PyAutoGUI` mouse/keyboard dispatch with `FAILSAFE=True` (`EXECUTE`).
-- Full four-loop coordination inside `Orchestrator`.
+- Full four-loop concurrent integration inside `Orchestrator` (`OBSERVE`, `LISTEN`, `INFER`, `EXECUTE`).
 
 ---
 
@@ -67,7 +68,7 @@ SkyPilot AI establishes a four-loop concurrent architecture (`OBSERVE`, `LISTEN`
 | **Screen Perception** | `mss`, `opencv-python`, `numpy`, `pillow` | Active in `.venv` (`vision` extra installed) |
 | **Voice Perception** | `sounddevice`, `faster-whisper`, `webrtcvad-wheels` (CPU `int8` default + optional CUDA `float16`) | Active in `.venv` (`voice` extra installed) |
 | **Multimodal AI** | `google-genai` (`3.12.0`, Gemini API) | Active in `.venv` (`ai` extra installed) |
-| **Desktop Automation** | `pyautogui` | `automation` extra defined |
+| **Desktop Automation** | `pyautogui` (`0.9.54`, `FAILSAFE=True`) + Win32 `ctypes` emergency hotkey | Active in `.venv` (`automation` extra installed) |
 | **Monitoring & QA** | `logging`, `time.perf_counter`, `pytest`, `pytest-asyncio`, `pytest-mock`, `ruff` | Active in `.venv` |
 
 ---
@@ -85,7 +86,7 @@ flowchart TD
     Gemini -->|"Pydantic ComputerCommand"| Validator["ActionValidator"]
     State -->|"intent_version & screen bounds"| Validator
     Validator -->|"Validated action"| Execute["EXECUTE Loop"]
-    Execute -->|"PLANNED: PyAutoGUI"| Desktop["Windows 11 Input"]
+    Execute -->|"IMPLEMENTED (Mock-Tested): PyAutoGUI FAILSAFE=True"| Desktop["Windows 11 Input"]
 ```
 
 ### Four-Loop Explanation
@@ -93,7 +94,7 @@ flowchart TD
 1. **`OBSERVE` (`app/perception/screen.py`)**: Captures desktop frames at configured FPS, computes local change ratio, and pushes changed frames into `LatestFrameBuffer`.
 2. **`LISTEN` (`app/perception/audio.py`, `app/perception/vad.py`)**: Captures microphone audio on explicit opt-in via `sounddevice`, buffers blocks in bounded `AudioFrameBuffer`, segments speech with Silero ONNX / WebRTC VAD, transcribes locally with `faster-whisper` (CPU `int8` fallback or optional CUDA `float16`), and updates `SharedState.intent_version` only for validated non-duplicate instructions.
 3. **`INFER` (`app/intelligence/gemini.py`, `app/intelligence/commands.py`)**: Wakes on frame/intent events, enforces `AI_ENABLED`, cooldowns, rate/session caps, and payload deduplication, prepares resized JPEG payloads (`prepare_screen_frame_for_api`), requests structured `GeminiStructuredOutput` via `google-genai`, checks mid-flight `intent_version`, and stamps authoritative `CommandBatch` objects.
-4. **`EXECUTE` (`app/execution/`)**: Validates every command through `ActionValidator` (allowlist, age, intent version, coordinates, confirmation, emergency stop) before dispatching mouse/keyboard events.
+4. **`EXECUTE` (`app/execution/`)**: Validates every command through `ActionValidator` and `CoordinateMapper` (allowlist, age, intent version, DPI/bounds certainty, confirmation, emergency stop), executes sequentially via `ExecutionController` (`MouseExecutor` / `KeyboardExecutor` on a single worker with `FAILSAFE=True`), supports `dry_run=True`, and supports independent `EmergencyStopController` cancellation + input release.
 
 ### Data Flow
 
@@ -137,8 +138,12 @@ skypilot-ai/
 │   │   └── intent.py
 │   ├── execution/
 │   │   ├── __init__.py
+│   │   ├── controller.py
+│   │   ├── coordinates.py
+│   │   ├── emergency.py
 │   │   ├── keyboard.py
 │   │   ├── mouse.py
+│   │   ├── results.py
 │   │   └── validator.py
 │   └── monitoring/
 │       ├── __init__.py
@@ -151,6 +156,7 @@ skypilot-ai/
 ├── benchmarks/
 │   ├── README.md
 │   ├── audio_benchmark.py
+│   ├── execution_benchmark.py
 │   ├── gemini_benchmark.py
 │   └── screen_benchmark.py
 ├── artifacts/
@@ -161,6 +167,7 @@ skypilot-ai/
 │   ├── PHASE_1_AUDIT.md
 │   ├── PHASE_2_DESIGN.md
 │   ├── PHASE_3_DESIGN.md
+│   ├── PHASE_4_DESIGN.md
 │   └── SECURITY.md
 ├── .env.example
 ├── .gitignore
@@ -192,10 +199,10 @@ uv venv --python 3.12 .venv
 
 ### Dependency Installation
 
-Install the foundation, QA, Phase 1 vision, Phase 2 voice, and Phase 3 Gemini SDK dependencies:
+Install the complete foundation, QA, vision, voice, Gemini SDK, and Windows automation dependencies:
 
 ```powershell
-uv pip install --python .venv\Scripts\python.exe -e ".[vision,voice,ai,dev]"
+uv pip install --python .venv\Scripts\python.exe -e ".[all,dev]"
 ```
 
 > **Note on Whisper Model Weights & Optional CUDA**: `faster-whisper` lazily downloads model weights (e.g., `base`, ~145 MB) from Hugging Face on the first live transcription unless already cached locally (`WHISPER_LOCAL_FILES_ONLY=true` disables downloads). CPU `int8` works out of the box; `WHISPER_DEVICE=cuda` (`float16`) requires compatible NVIDIA cuBLAS/cuDNN runtime libraries and automatically falls back to CPU `int8` when `WHISPER_DEVICE=auto`.
@@ -249,6 +256,9 @@ When ready to implement and run live capture, voice, Gemini, and desktop automat
 # Run non-interactive 10-second voice demo with explicit opt-in flag
 .venv\Scripts\python.exe main.py --listen-demo --activate-mic --duration 10
 
+# Validate a sample desktop batch safely in dry-run mode (no OS mouse/keyboard IO)
+.venv\Scripts\python.exe main.py --execute-dry-run
+
 # Emit structured JSON logs
 .venv\Scripts\python.exe main.py --json-logs
 ```
@@ -279,6 +289,10 @@ $env:SKYPILOT_RUN_HARDWARE_TESTS="1"
 $env:SKYPILOT_RUN_HARDWARE_TESTS="1"
 .venv\Scripts\python.exe -m pytest tests/integration/test_audio_hardware_smoke.py -m hardware -s
 
+# Run opt-in Phase 4 display geometry / FAILSAFE dry-run smoke test
+$env:SKYPILOT_RUN_HARDWARE_TESTS="1"
+.venv\Scripts\python.exe -m pytest tests/integration/test_execution_hardware_smoke.py -m hardware -s
+
 # Run Ruff lint and formatting checks
 .venv\Scripts\python.exe -m ruff check .
 .venv\Scripts\python.exe -m ruff format --check .
@@ -299,6 +313,9 @@ $env:SKYPILOT_RUN_HARDWARE_TESTS="1"
 
 # Mocked Gemini preprocessing, parsing, and Pydantic validation benchmark (zero API cost)
 .venv\Scripts\python.exe benchmarks/gemini_benchmark.py --iterations 50
+
+# Mocked Phase 4 validation, dispatch, and end-to-end execution benchmark
+.venv\Scripts\python.exe benchmarks/execution_benchmark.py --iterations 100
 ```
 
 See [benchmarks/README.md](benchmarks/README.md) for measurement methodology and recorded results.
@@ -317,16 +334,16 @@ See [benchmarks/README.md](benchmarks/README.md) for measurement methodology and
 
 ## Current Implementation Status, Limitations & Roadmap
 
-- **Current Status**: Phase 1 (`ScreenObserver`), Phase 2 (`AudioObserver` + VAD + `faster-whisper`), and Phase 3 (`GeminiClient` + `CommandBatch` + budget protection + mocked SDK tests) are `IMPLEMENTED` and `TESTED` offline. PyAutoGUI dispatch (`EXECUTE`) and full 4-loop orchestration remain `PLANNED`. Live Gemini API calls require explicit user `AI_ENABLED=true` opt-in and are `NOT MEASURED` in automated tests.
+- **Current Status**: Phase 1 (`ScreenObserver`), Phase 2 (`AudioObserver` + VAD + `faster-whisper`), Phase 3 (`GeminiClient` + `CommandBatch` + budget protection), and Phase 4 (`ExecutionController` + `MouseExecutor` + `KeyboardExecutor` + `CoordinateMapper` + `EmergencyStopController`) are `IMPLEMENTED` and `TESTED` offline/mocked. Full 4-loop integration inside `Orchestrator` remains `PLANNED`.
 - **Known Limitations**:
-  - `ScreenObserver` and `AudioObserver` run via dedicated CLI demos (`--observe-demo`, `--listen-demo`) and test suites; wiring all four concurrent loops inside `Orchestrator` is deferred to the full integration phase.
-  - Mean absolute pixel difference (`SCREEN_CHANGE_THRESHOLD`) can classify small localized UI edits (e.g., a 1-character text change or small icon toggle) as `minor` if total screen area changed is small, while full-screen scrolling triggers `significant`.
-  - `mss` captures physical pixels; Windows per-monitor DPI scaling (e.g., 125%/150%) will need coordinate normalization when `EXECUTE` is implemented.
-  - `faster-whisper` requires downloading model weights (~145 MB for `base`) on first live transcription unless pre-cached; CUDA acceleration requires matching NVIDIA cuBLAS/cuDNN DLLs (otherwise `WHISPER_DEVICE=auto` falls back to CPU `int8`).
+  - `ScreenObserver`, `AudioObserver`, `GeminiClient`, and `ExecutionController` are implemented as modular engines with CLI/benchmark entrypoints; wiring all four concurrent loops end-to-end inside `Orchestrator` is the next milestone.
+  - Mean absolute pixel difference (`SCREEN_CHANGE_THRESHOLD`) can classify small localized UI edits as `minor` if total screen area changed is small.
+  - `pyautogui` initializes System-DPI awareness (`SetProcessDPIAware()`), whereas `mss` captures physical pixels; on mixed-DPI multi-monitor Windows 11 setups without explicit `MonitorGeometry`, `CoordinateMapper` rejects ambiguous mappings rather than clicking inaccurately.
+  - `faster-whisper` requires downloading model weights (~145 MB for `base`) on first live transcription unless pre-cached.
 - **Future Improvements**:
-  1. Implement `google-genai` structured output client with real `usage_metadata` logging (`INFER`).
-  2. Implement `PyAutoGUI` execution with confirmation UI/hotkey, DPI calibration, and emergency-stop global hotkey (`EXECUTE`).
-  3. Wire all four loops (`OBSERVE`, `LISTEN`, `INFER`, `EXECUTE`) inside `Orchestrator`.
+  1. Wire all four concurrent loops (`OBSERVE`, `LISTEN`, `INFER`, `EXECUTE`) inside `Orchestrator`.
+  2. Add live per-monitor Windows DPI query (`GetDpiForMonitor`) into `MonitorGeometry` construction.
+  3. Add sensitive-window detection (password managers / UAC prompts) before screen submission.
 
 ---
 
@@ -336,6 +353,7 @@ See [benchmarks/README.md](benchmarks/README.md) for measurement methodology and
 - [docs/PHASE_1_AUDIT.md](docs/PHASE_1_AUDIT.md) — Phase 1 code, security, and performance audit findings and resolutions.
 - [docs/PHASE_2_DESIGN.md](docs/PHASE_2_DESIGN.md) — Phase 2 local voice perception architecture, VAD state machine, concurrency, and privacy design.
 - [docs/PHASE_3_DESIGN.md](docs/PHASE_3_DESIGN.md) — Phase 3 `google-genai` multimodal client, `CommandBatch` schema, budget protection, and retry architecture.
+- [docs/PHASE_4_DESIGN.md](docs/PHASE_4_DESIGN.md) — Phase 4 safe PyAutoGUI execution, DPI coordinate mapping, emergency stop, and dry-run design.
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — Windows 11 environment setup, VS Code config, testing, and troubleshooting.
 - [docs/SECURITY.md](docs/SECURITY.md) — Credential hygiene, privacy boundaries, and desktop safety gates.
 - [AGENTS.md](AGENTS.md) — Engineering rules for future coding agent sessions.

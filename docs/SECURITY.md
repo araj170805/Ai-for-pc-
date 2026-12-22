@@ -37,22 +37,23 @@ SkyPilot AI is designed to observe a real Windows 11 desktop and eventually disp
 
 `app/execution/validator.py` (`ActionValidator`) acts as a mandatory pre-execution firewall before `MouseExecutor` or `KeyboardExecutor` can touch the OS:
 
-1. **Disabled by Default**: `EXECUTION_ENABLED` defaults to `false`.
-2. **Emergency Stop Latch**: `SharedState.emergency_stop_event` immediately blocks all new actions, clears pending frames, and invokes `emergency_release()` on mouse and keyboard executors.
-3. **Strict Pydantic Command Schema**: `ComputerCommand` (`extra="forbid"`) accepts only structured parameters (`action`, `x`, `y`, `text`, `key`, `scroll_amount`, `reason`, `intent_version`, `created_at_monotonic`).
+1. **Disabled by Default**: `EXECUTION_ENABLED` defaults to `false`. Use `dry_run=True` (`main.py --execute-dry-run`) to verify batches without touching OS input.
+2. **Emergency Stop Latch & Hotkey**: `EmergencyStopController` (`app/execution/emergency.py`) and `SharedState.emergency_stop_event` immediately cancel active commands, block new actions until explicitly reset, monitor an optional Win32 emergency hotkey (`EXECUTION_EMERGENCY_HOTKEY=ctrl+alt+shift+escape`) outside any GUI loop, and invoke `emergency_release()` on mouse and keyboard executors.
+3. **Strict Pydantic Command Schema**: `ComputerCommand` (`extra="forbid"`) accepts only structured parameters (`action`, `x`/`y`/`coordinates`, `text`, `key`, `scroll_direction`, `scroll_amount`, `wait_ms`, `reasoning_summary`, `intent_version`, `created_at_monotonic`).
    - **No Shell Execution**: The AI model can never generate PowerShell/CMD commands.
    - **No Code Execution**: The model can never emit arbitrary Python code for `eval()`/`exec()`.
-4. **Explicit Action Allowlist**: `ALLOWED_ACTIONS` defaults to `click,double_click,type,press_key,scroll` and rejects unrecognized actions at config load time and execution time.
-5. **Intent Version Verification**: Commands tied to an outdated `intent_version` (e.g., interrupted by a newer voice instruction) are rejected as `stale_intent_version`.
+4. **Explicit Action & Key Allowlists**: `ALLOWED_ACTIONS` defaults to `click,double_click,type,press_key,scroll,wait`, `validate_key_specification()` blocks arbitrary/malformed key strings, and `ActionValidator` rejects null bytes and oversized `type` payloads (`EXECUTION_MAX_TYPE_LENGTH`).
+5. **Intent Version Verification**: Commands tied to an outdated `intent_version` (e.g., interrupted by a newer voice instruction) are rejected as `stale_intent_version` (`ExecutionStatus.STALE`).
 6. **Command Age Expiration**: Commands older than `MAX_COMMAND_AGE_MS` (default `1500 ms`) are rejected as `command_expired`.
-7. **Screen Coordinate Bounds Check**: Pointer actions (`click`, `double_click`) are rejected if `screen_dimensions` are unknown or `(x, y)` falls outside `[0, width) x [0, height)`.
-8. **Action Confirmation Gate**: `REQUIRE_ACTION_CONFIRMATION` defaults to `true`, blocking unconfirmed actions unless explicit operator confirmation is supplied.
-9. **Safe Input Release**: Both `MouseExecutor.emergency_release()` and `KeyboardExecutor.emergency_release()` clear tracked held inputs so errors never leave keys or mouse buttons stuck down.
+7. **Screen Coordinate Bounds & DPI Certainty (`CoordinateMapper`)**: Pointer actions (`click`, `double_click`) are rejected if `screen_dimensions` are unknown, `(x, y)` falls outside bounds, or multi-monitor DPI/aspect scaling is ambiguous (`uncertain_coordinate_mapping`).
+8. **PyAutoGUI Failsafe Mandatory**: `MouseExecutor` and `KeyboardExecutor` force `pyautogui.FAILSAFE = True` before every dispatch and refuse execution if failsafe is not enabled.
+9. **Action Confirmation Gate**: `REQUIRE_ACTION_CONFIRMATION` defaults to `true`, blocking unconfirmed actions unless explicit operator confirmation is supplied.
+10. **Safe Input Release**: `KeyboardExecutor` tracks modifier `keyDown` calls and releases them in reverse order inside `try ... finally`, and `emergency_release()` calls `mouseUp`/`keyUp` on any tracked held inputs.
 
 ---
 
 ## 5. Logging Restrictions
 
 - Never log raw `GEMINI_API_KEY` values, authorization headers, or full environment dumps.
-- Never log raw keystrokes typed into sensitive fields once live execution is added.
+- Never log raw `type` command text payloads into logs or `ExecutionResult.error_description`.
 - Use `app.monitoring.logger.configure_logging(..., secrets=settings.secret_values())` for all entrypoints.
