@@ -1,0 +1,206 @@
+# SkyPilot AI — Architecture Specification
+
+## 1. Implementation Status Legend
+
+This document clearly distinguishes what is **IMPLEMENTED** in the current foundation versus what is **PLANNED** for upcoming milestones:
+
+- **IMPLEMENTED**: Configuration & secret validation (`app/core/config.py`), latest-frame-wins & bounded event buffers (`app/core/events.py`), shared async state / intent versioning / session budget limiter (`app/core/state.py`), orchestrator lifecycle & emergency stop (`app/core/orchestrator.py`), strict command schema (`app/intelligence/commands.py`), image resize/JPEG payload compression & error classifier (`app/intelligence/gemini.py`), pre-execution safety validator (`app/execution/validator.py`), secret-redacting logger & `perf_counter` metrics (`app/monitoring/`).
+- **PLANNED**: Live `MSS` + `OpenCV` capture loop (`ScreenObserver.capture_once`), live `sounddevice` + `faster-whisper` audio loop (`VoiceListener.listen_once`), live `google-genai` network request (`GeminiClient.infer_actions`), and live `PyAutoGUI` mouse/keyboard dispatch (`MouseExecutor.execute`, `KeyboardExecutor.execute`).
+
+---
+
+## 2. High-Level Architecture
+
+SkyPilot AI separates perception, speech recognition, multimodal reasoning, and desktop execution into four independently managed `asyncio` tasks coordinated by `Orchestrator` and `SharedState`.
+
+```mermaid
+flowchart TD
+    Screen["Windows 11 Desktop Screen"] -->|"PLANNED: MSS Capture"| Observe["OBSERVE Loop (ScreenObserver)"]
+    Mic["Microphone Audio"] -->|"PLANNED: sounddevice + faster-whisper"| Listen["LISTEN Loop (VoiceListener)"]
+
+    Observe -->|"IMPLEMENTED: LatestFrameBuffer (cap=1)"| Shared["SharedState & Buffers"]
+    Listen -->|"IMPLEMENTED: IntentManager (intent_version++)"| Shared
+
+    Shared -->|"Frame + ActiveIntent"| Infer["INFER Loop (GeminiClient)"]
+    Infer -->|"IMPLEMENTED: SessionBudgetLimiter & Resize/JPEG"| Gemini["PLANNED: Google Gemini API"]
+    Gemini -->|"Structured CommandBatch"| Validate["IMPLEMENTED: ActionValidator"]
+
+    Shared -->|"Current intent_version & screen_dimensions"| Validate
+    Validate -->|"Approved ComputerCommand"| Execute["EXECUTE Loop (Mouse / Keyboard Executors)"]
+    Execute -->|"PLANNED: PyAutoGUI Dispatch"| Desktop["Windows 11 Input Events"]
+
+    Emergency["Emergency Stop / Interruption"] -->|"IMPLEMENTED: emergency_stop_event"| Shared
+    Emergency -->|"IMPLEMENTED: release held inputs"| Execute
+```
+
+---
+
+## 3. Component Responsibilities
+
+| Module | Status | Responsibility |
+| :--- | :--- | :--- |
+| `app/core/config.py` | IMPLEMENTED | Loads `.env`, enforces bounds, validates `AI_ENABLED` credentials, parses `ALLOWED_ACTIONS`, masks secrets. |
+| `app/core/events.py` | IMPLEMENTED | Defines `ScreenFrame`, `TranscriptEvent`, `LatestFrameBuffer` (latest-frame-wins), and bounded `AsyncEventBus`. |
+| `app/core/state.py` | IMPLEMENTED | Holds `SharedState` (`asyncio.Lock`), monotonic `intent_version`, `emergency_stop_event`, and `SessionBudgetLimiter`. |
+| `app/core/orchestrator.py` | IMPLEMENTED (skeleton) | Starts/stops the 4 async tasks, wires components, and executes `emergency_stop()`. |
+| `app/perception/screen.py` | BOUNDARY + HELPERS | Frame hash + grayscale absdiff math implemented; live MSS capture loop planned. |
+| `app/perception/audio.py` | BOUNDARY + HELPERS | Whisper CPU/CUDA runtime resolver implemented; live `sounddevice` + `faster-whisper` loop planned. |
+| `app/intelligence/commands.py` | IMPLEMENTED | Strict Pydantic v2 `ComputerCommand` (`extra="forbid"`) and `CommandBatch` schemas. |
+| `app/intelligence/intent.py` | IMPLEMENTED | Updates `intent_version` on new instructions and checks whether prior versions are superseded. |
+| `app/intelligence/gemini.py` | BOUNDARY + GUARDS | Preflight checks, budget/cooldown gating, Pillow resize/JPEG prep, and error classification implemented; live SDK call planned. |
+| `app/execution/validator.py` | IMPLEMENTED | Enforces execution flag, emergency stop, allowlist, intent version, command age, screen bounds, and confirmation gate. |
+| `app/execution/mouse.py` / `keyboard.py` | BOUNDARY + SAFETY | Validation gating and `emergency_release()` implemented; PyAutoGUI dispatch planned. |
+| `app/monitoring/logger.py` / `metrics.py` | IMPLEMENTED | Secret-redacting formatter/filter, JSON logging, `perf_counter` stage latency tracking, real event counters. |
+
+---
+
+## 4. Four Asynchronous Loops & Concurrent Coordination
+
+```mermaid
+flowchart LR
+    subgraph ConcurrentLoops["Orchestrator Managed Tasks"]
+        O["OBSERVE Loop (10 FPS target)"]
+        L["LISTEN Loop (VAD + Local Whisper)"]
+        I["INFER Loop (Event-Driven)"]
+        E["EXECUTE Loop (Guarded Queue)"]
+    end
+
+    O -->|"put() overwrites stale frame"| LFB["LatestFrameBuffer (size 1)"]
+    L -->|"submit_instruction() bumps version"| SS["SharedState (intent_version)"]
+    LFB -->|"asyncio.Event wakeup"| I
+    SS -->|"intent_changed_event"| I
+    I -->|"bounded command_queue (max 8)"| E
+    SS -->|"emergency_stop_event"| E
+```
+
+### Communication Between Loops
+
+- **No Shared Mutable Globals Without Synchronization**: `SharedState` guards mutations with `asyncio.Lock`, while `SessionBudgetLimiter` uses `threading.Lock` so preflight checks remain safe across async tasks or worker threads.
+- **Event-Driven Wakeups**: `LatestFrameBuffer` and `SharedState.intent_changed_event` use `asyncio.Event` rather than busy-wait polling sleeps.
+- **Bounded Command Queue**: `Orchestrator.command_queue` has `maxsize=8` to prevent unbounded backlog if execution pauses for confirmation.
+
+---
+
+## 5. Voice Instruction & Interruption Sequence
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant Listen as "LISTEN Loop"
+    participant State as "SharedState"
+    participant Infer as "INFER Loop"
+    participant Gemini as "GeminiClient"
+    participant Validator as "ActionValidator"
+    participant Execute as "EXECUTE Loop"
+
+    User->>Listen: Speaks instruction A ("Open Notepad")
+    Listen->>State: update_intent("Open Notepad") -> intent_version = 1
+    State-->>Infer: intent_changed_event.set()
+    Infer->>Gemini: preflight_check(frame, intent v1)
+    Gemini-->>Infer: CommandBatch(intent_version=1)
+    Infer->>Execute: enqueue ComputerCommand(intent_version=1)
+
+    Note over User,Listen: User interrupts before execution completes
+    User->>Listen: Speaks instruction B ("Cancel, open Calculator")
+    Listen->>State: update_intent("Cancel, open Calculator") -> intent_version = 2
+    Execute->>Validator: validate(command v1, current_intent_version=2)
+    Validator-->>Execute: ValidationResult(is_valid=False, reason="stale_intent_version")
+    Note over Execute: Stale v1 command discarded safely
+```
+
+---
+
+## 6. Data-Flow Diagram
+
+```mermaid
+flowchart TD
+    RawScreen["Raw Desktop Pixels"] -->|"Local grayscale absdiff"| DiffCheck{"change_score >= threshold?"}
+    DiffCheck -->|"No (static screen)"| DropLocal["Discard locally (0 API cost)"]
+    DiffCheck -->|"Yes"| FrameBuf["LatestFrameBuffer (overwrites unread older frame)"]
+
+    FrameBuf -->|"Pop latest frame"| AgeCheck{"age_ms <= FRAME_MAX_AGE_MS?"}
+    AgeCheck -->|"Expired"| DropExpired["Drop stale frame"]
+    AgeCheck -->|"Fresh"| BudgetCheck{"SessionBudgetLimiter allows?"}
+
+    BudgetCheck -->|"Blocked (budget/cooldown/duplicate)"| SkipInfer["Skip Gemini call & log counter"]
+    BudgetCheck -->|"Allowed"| Compress["prepare_image_for_api (resize + JPEG)"]
+    Compress -->|"HTTPS (PLANNED)"| Model["Gemini Multimodal Model"]
+    Model -->|"JSON -> ComputerCommand"| ExecGate["ActionValidator (allowlist, version, age, bounds, confirm)"]
+    ExecGate -->|"Approved (PLANNED)"| OSInput["Windows Input Dispatch"]
+    ExecGate -->|"Rejected"| AuditLog["Increment rejection metric & log reason"]
+```
+
+---
+
+## 7. Buffering, Backpressure, Versioning & Cancellation
+
+### Latest-Frame-Wins Buffering (`LatestFrameBuffer`)
+Real-time screen capture produces frames faster than multimodal inference can consume them. Queuing frames in a FIFO list causes multi-second visual lag ("acting on the past"). `LatestFrameBuffer` holds **at most one `ScreenFrame`**. Calling `put(frame)` replaces any unread frame and increments `dropped_frames`, guaranteeing `INFER` always sees the freshest desktop state.
+
+### Backpressure Handling
+- **Perception -> Inference**: Absorbed via `LatestFrameBuffer` (drop-oldest-in-1-slot).
+- **Internal Events**: `AsyncEventBus` uses a bounded `collections.deque` (`maxsize=64`) with explicit eviction tracking (`dropped_events`).
+- **Inference -> Execution**: Bounded `asyncio.Queue(maxsize=8)`.
+
+### Intent Versioning & Stale-Command Rejection
+Every new voice instruction increments `SharedState.intent_version` monotonically (`1, 2, 3, ...`). Every `ComputerCommand` embeds the `intent_version` and `created_at_monotonic` timestamp from the inference turn that produced it. Before any OS action runs, `ActionValidator.validate()` rejects commands where:
+- `command.intent_version != current_intent_version` (`stale_intent_version`)
+- `(now - command.created_at_monotonic) * 1000 > MAX_COMMAND_AGE_MS` (`command_expired`)
+
+### Cancellation & Emergency Stop Strategy
+Calling `Orchestrator.stop()` sets `_stop_event`, wakes waiting events, cancels all four task handles, and awaits `asyncio.gather(..., return_exceptions=True)`. Calling `Orchestrator.emergency_stop(reason)` additionally:
+1. Sets `SharedState.emergency_stop_event` and transitions lifecycle to `EMERGENCY_STOPPED`.
+2. Calls `MouseExecutor.emergency_release()` and `KeyboardExecutor.emergency_release()`.
+3. Clears `LatestFrameBuffer` and cancels all loops.
+
+---
+
+## 8. Gemini Inference Lifecycle & Error Handling
+
+1. **Preflight (`GeminiClient.preflight_check`)**: Verifies `AI_ENABLED=true`, non-empty `GEMINI_API_KEY` and `GEMINI_MODEL`, frame freshness (`FRAME_MAX_AGE_MS`), and `SessionBudgetLimiter.can_request()`.
+2. **Atomic Acquisition (`try_acquire`)**: Reserves a session slot, checks per-minute sliding window, enforces `AI_MIN_REQUEST_INTERVAL_SECONDS`, and deduplicates `(image_hash, intent_version)`.
+3. **Payload Preparation (`prepare_image_for_api`)**: Converts image to RGB, scales longest edge down to `AI_MAX_IMAGE_DIMENSION` (`1280` default) via Lanczos resampling, and encodes JPEG at `AI_IMAGE_JPEG_QUALITY` (`65` default).
+4. **Error Classification (`classify_gemini_error`)**:
+   - `AUTH` (`401`/`403`/invalid key): **never retried**.
+   - `QUOTA_EXCEEDED` (`429`/`RESOURCE_EXHAUSTED`): **never retried** aggressively.
+   - `INVALID_REQUEST` (`400`): **never retried**.
+   - `TRANSIENT` (`500`/`502`/`503`/`504`) and `TIMEOUT`: eligible for bounded exponential backoff (`should_retry_error`).
+
+---
+
+## 9. API Cost Optimization Design (18 Protections)
+
+Because Gemini API credits are strictly limited, SkyPilot AI embeds cost protection at the architecture level rather than as an afterthought:
+
+| # | Protection | Implementation / Design Mechanism | Status |
+| :--- | :--- | :--- | :--- |
+| 1 | `AI_ENABLED` defaults to `false` | `AppSettings.ai_enabled = False`; `GeminiClient` raises `GeminiInferenceBlockedError` when disabled. | IMPLEMENTED |
+| 2 | Zero API calls at startup | `main.py` and `Orchestrator.start_dry_run()` never invoke `GeminiClient.infer_actions`. | IMPLEMENTED |
+| 3 | Do not send every screenshot | `OBSERVE` filters frames locally before `INFER` wakes. | DESIGNED / BOUNDARY |
+| 4 | Local OpenCV change detection | `compute_mean_abs_diff_percent` + `SCREEN_CHANGE_THRESHOLD` gate frame publishing. | HELPER IMPLEMENTED / LOOP PLANNED |
+| 5 | Local speech recognition | `VoiceListener` targets local `faster-whisper` with CPU fallback rather than cloud STT. | BOUNDARY / PLANNED |
+| 6 | Send frames only on new decision | `INFER` only runs when active intent + new visual change or post-action verification requires it. | PLANNED |
+| 7 | Resize images before submission | `prepare_image_for_api()` downscales longest edge to `AI_MAX_IMAGE_DIMENSION`. | IMPLEMENTED |
+| 8 | JPEG compression | `prepare_image_for_api()` encodes optimized JPEG at `AI_IMAGE_JPEG_QUALITY`. | IMPLEMENTED |
+| 9 | Request deduplication | `SessionBudgetLimiter` rejects identical `(frame_hash, intent_version)` pairs (`duplicate_frame_and_intent`). | IMPLEMENTED |
+| 10 | Avoid repeated system prompts | Planned `google-genai` client will reuse cached/configured `system_instruction` rather than duplicating prompt blocks in user turns. | PLANNED |
+| 11 | Configurable inference cooldown | `AI_MIN_REQUEST_INTERVAL_SECONDS` enforced in `SessionBudgetLimiter`. | IMPLEMENTED |
+| 12 | Per-minute & per-session caps | `AI_MAX_CALLS_PER_MINUTE` sliding window + `AI_MAX_CALLS_PER_SESSION` hard cap. | IMPLEMENTED |
+| 13 | Request timeouts | `AI_REQUEST_TIMEOUT_SECONDS` (default `15s`) validated in `AppSettings` and reserved for SDK calls. | CONFIG IMPLEMENTED / CALL PLANNED |
+| 14 | Bounded retry & backoff | `should_retry_error()` limits retries strictly to `TRANSIENT` and `TIMEOUT` categories. | CLASSIFIER IMPLEMENTED |
+| 15 | No retry on quota/auth errors | `AUTH` (`401`/`403`) and `QUOTA_EXCEEDED` (`429`) return `should_retry_error() == False`. | IMPLEMENTED |
+| 16 | Log real provider token usage | `MetricsCollector.record_provider_token_usage()` accepts only provider `usage_metadata`; no fake estimators exist. | IMPLEMENTED |
+| 17 | No unverified free-tier claims | Documentation and `.env.example` direct users to verify model/billing tier in Google AI Studio. | DOCUMENTED |
+| 18 | Auto-stop on session budget | `SessionBudgetLimiter.try_acquire()` returns `("False", "session_budget_exhausted")` once cap is hit. | IMPLEMENTED |
+
+---
+
+## 10. Performance Considerations & Security Boundaries
+
+- **CPU Fallback**: `VoiceListener.resolve_whisper_runtime()` falls back to `("cpu", "int8")` whenever CUDA is unavailable or `WHISPER_DEVICE=cpu`.
+- **High-Resolution Timing**: `MetricsCollector` uses `time.perf_counter()` exclusively for monotonic elapsed durations.
+- **Security Boundaries**:
+  - No shell or raw Python execution from model outputs (`ComputerCommand` validates closed `ActionType` enum only).
+  - Secret redaction in logs and configuration exceptions (`SecretRedactingFilter` + `redact_text`).
+  - Default-safe `EXECUTION_ENABLED=false` and `REQUIRE_ACTION_CONFIRMATION=true`.
+  - See [SECURITY.md](SECURITY.md) for the complete threat-control checklist.

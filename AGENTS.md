@@ -1,0 +1,117 @@
+# AGENTS.md — SkyPilot AI Engineering Guide
+
+Read this file completely before modifying any code, configuration, tests, or documentation in **SkyPilot AI**.
+
+---
+
+## 1. Project Objective
+
+SkyPilot AI is a real-time multimodal computer-use AI agent for **Windows 11** built as an engineering project for **Scogo AI**. It observes the desktop screen, listens to live voice commands locally, reasons over screen + intent via Google Gemini, and executes strictly validated mouse and keyboard operations across four concurrent `asyncio` loops:
+
+- `OBSERVE` — Screen capture + local change detection (`LatestFrameBuffer`)
+- `LISTEN` — Microphone capture + local Whisper transcription (`IntentManager`)
+- `INFER` — Budget-guarded multimodal Gemini reasoning (`GeminiClient`)
+- `EXECUTE` — Pre-execution safety validation + desktop dispatch (`ActionValidator`)
+
+---
+
+## 2. Technology Stack
+
+- **Language / Runtime**: Python 3.12 (`.venv` via `uv`, compatible with Python `>=3.11,<3.14`)
+- **Core & Validation**: `asyncio`, `pydantic`, `pydantic-settings`, `python-dotenv`, `numpy`, `pillow`
+- **Screen Perception (optional `vision` extra)**: `mss`, `opencv-python`
+- **Voice Perception (optional `voice` extra)**: `sounddevice`, `faster-whisper` (CPU fallback required; CUDA optional)
+- **Multimodal AI (optional `ai` extra)**: `google-genai`
+- **Desktop Automation (optional `automation` extra)**: `pyautogui`
+- **QA & Tooling**: `pytest`, `pytest-asyncio`, `pytest-mock`, `ruff`, `git`
+
+---
+
+## 3. Folder Conventions
+
+```text
+app/
+├── core/          # Config, shared state, event/buffer primitives, 4-loop orchestrator
+├── perception/    # Screen capture (MSS/OpenCV) and audio/STT (sounddevice/faster-whisper)
+├── intelligence/  # Pydantic command schemas, intent versioning, Gemini client & payload prep
+├── execution/     # Pre-execution ActionValidator, mouse and keyboard dispatchers
+└── monitoring/    # Secret-redacting logging and perf_counter latency/event metrics
+tests/
+├── unit/          # Fast hardware-independent tests using mocks
+└── integration/   # Component wiring tests without live Gemini or live mouse/keyboard IO
+benchmarks/        # Reproducible latency & payload benchmark scripts (no fake numbers)
+artifacts/         # Runtime/test output directory (contents git-ignored except .gitkeep)
+docs/              # ARCHITECTURE.md, DEVELOPMENT.md, SECURITY.md
+```
+
+- Keep all application source code inside `app/` and entrypoint in `main.py` at the project root.
+- Do not create empty placeholder files; every module must have clear docstrings, typed contracts, and explicit `TODO` markers for deferred milestones.
+
+---
+
+## 4. Architecture Rules
+
+1. **Four-Loop Separation**: Never couple screen capture, audio transcription, Gemini inference, or GUI execution into blocking synchronous chains.
+2. **No Unbounded Queues**: Real-time frames must use `LatestFrameBuffer` (capacity = 1, latest-frame-wins). Event queues must be bounded.
+3. **Intent Versioning & Stale Rejection**: Every new voice command increments `SharedState.intent_version`. `ActionValidator` must reject commands with outdated `intent_version` or expired `created_at_monotonic` age.
+4. **No Arbitrary Sleep Coordination**: Use `asyncio.Event`, `asyncio.wait_for`, and task cancellation rather than blind `time.sleep` or polling loops.
+5. **CPU Fallback Required**: Optional NVIDIA GPU acceleration must never prevent CPU execution.
+
+---
+
+## 5. Coding Standards & Type Hints
+
+- Follow **PEP 8** enforced by **Ruff** (`line-length = 100`).
+- **Type Hints Required**: Every function, method, parameter, and return type must be annotated (`from __future__ import annotations`).
+- **Docstrings**: Every module, class, and public function must have a concise, accurate docstring.
+- **Small Modular Functions**: Prefer shallow nesting, early returns, and single-responsibility helpers.
+- **No Silent Exception Swallowing**: Never write bare `except: pass` or discard errors silently. Log or propagate with sanitized context.
+
+---
+
+## 6. Security & Desktop Safety Rules
+
+- `EXECUTION_ENABLED` must default to `false`.
+- `REQUIRE_ACTION_CONFIRMATION` must default to `true`.
+- Never execute AI-generated shell commands or arbitrary `eval`/`exec` Python code.
+- Every desktop action must validate against `ComputerCommand` (Pydantic `extra="forbid"`) and `ActionValidator` (allowlist, screen dimensions, command age, intent version, emergency stop, confirmation gate).
+- Always provide an emergency stop path (`Orchestrator.emergency_stop`) that releases held mouse buttons and modifier keys.
+
+---
+
+## 7. Environment Variables & API Credit Protection
+
+- `.env` must **never** be committed to Git; `.env.example` must **never** contain real secrets.
+- `GEMINI_API_KEY` must use `SecretStr` and be registered with `SecretRedactingFilter`. Never print or log API keys, and never include credentials in exception messages.
+- `AI_ENABLED` must default to `false`.
+- Never call Gemini during application startup, during `pytest`, or on static unchanged frames.
+- Enforce `SessionBudgetLimiter`: session cap, per-minute rate limit, cooldown interval, and `(frame_hash, intent_version)` deduplication.
+- Resize and JPEG-compress images via `prepare_image_for_api` before submission.
+- Never retry `AUTH` or `QUOTA_EXCEEDED` errors repeatedly; use bounded backoff only for `TRANSIENT` / `TIMEOUT` failures.
+- Do not hardcode unverified Gemini model names or claim API calls are free.
+
+---
+
+## 8. Testing, Linting & Anti-Fake Rules
+
+### Commands
+
+```powershell
+# Run all tests
+.venv\Scripts\python.exe -m pytest
+
+# Run lint and format checks
+.venv\Scripts\python.exe -m ruff check .
+.venv\Scripts\python.exe -m ruff format --check .
+
+# Validate configuration safely (no API calls, no desktop actions)
+.venv\Scripts\python.exe main.py --check-config
+```
+
+### Strict Rules
+
+- **No Fake Implementations**: Do not pretend stubbed or `NotImplementedError` boundaries are working live features. Clearly label `IMPLEMENTED` vs `PLANNED`.
+- **No Fake Benchmarks or Token Counts**: Never invent token numbers, cost savings, or latency benchmarks. Only report actual `time.perf_counter()` measurements and provider-returned `usage_metadata`.
+- **No Real Hardware/API Side Effects in Tests**: Automated tests must mock screen capture, microphone audio, Gemini network calls, and PyAutoGUI desktop actions.
+- **Git Hygiene**: Verify `git status` and `.gitignore` before committing; never commit `.env`, `.venv/`, or local model weights.
+- **Documentation Sync**: Keep `README.md`, `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, and `docs/SECURITY.md` aligned with actual implemented code and commands.

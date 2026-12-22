@@ -1,0 +1,21 @@
+# SkyPilot AI — Runtime Dependencies
+# Core foundation (required for configuration, schemas, buffers, and image prep)
+pydantic>=2.10,<3.0
+pydantic-settings>=2.7,<3.0
+python-dotenv>=1.0.1,<2.0
+numpy>=2.0,<3.0
+pillow>=11.0,<14.0
+
+# Screen perception (Windows desktop capture + local change detection)
+mss>=10.0,<11.0
+opencv-python>=4.10,<6.0
+
+# Voice perception (local microphone capture + CPU/optional-GPU Whisper STT)
+sounddevice>=0.5,<1.0
+faster-whisper>=1.1,<2.0
+
+# Multimodal intelligence (official Google GenAI SDK)
+google-genai>=1.0,<4.0
+
+# Desktop automation (Windows mouse & keyboard dispatch)
+pyautogui>=0.9.54,<1.0

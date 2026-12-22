@@ -1,0 +1,82 @@
+[build-system]
+requires = ["setuptools>=75.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skypilot-ai"
+version = "0.1.0"
+description = "Real-time multimodal computer-use AI agent foundation for Windows 11."
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = { text = "MIT" }
+authors = [
+    { name = "Aditya" },
+]
+dependencies = [
+    "pydantic>=2.10,<3.0",
+    "pydantic-settings>=2.7,<3.0",
+    "python-dotenv>=1.0.1,<2.0",
+    "numpy>=2.0,<3.0",
+    "pillow>=11.0,<14.0",
+]
+
+[project.optional-dependencies]
+vision = [
+    "mss>=10.0,<11.0",
+    "opencv-python>=4.10,<6.0",
+]
+voice = [
+    "sounddevice>=0.5,<1.0",
+    "faster-whisper>=1.1,<2.0",
+]
+ai = [
+    "google-genai>=1.0,<4.0",
+]
+automation = [
+    "pyautogui>=0.9.54,<1.0",
+]
+all = [
+    "skypilot-ai[vision,voice,ai,automation]",
+]
+dev = [
+    "pytest>=8.3,<10.0",
+    "pytest-asyncio>=0.25,<2.0",
+    "pytest-mock>=3.14,<4.0",
+    "ruff>=0.9,<1.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-v --strict-markers"
+markers = [
+    "unit: Fast hardware-independent unit tests",
+    "integration: Integration tests verifying component wiring",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["app", "tests", "main.py"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "UP",  # pyupgrade
+    "SIM", # flake8-simplify
+    "RUF", # ruff-specific rules
+]
+ignore = []
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"

@@ -1,0 +1,359 @@
+"""Validated environment configuration and credential-safe settings loading."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Iterable
+from enum import StrEnum
+from pathlib import Path
+from typing import Annotated
+
+from dotenv import dotenv_values
+from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from app.monitoring.logger import REDACTED_PLACEHOLDER, redact_text
+
+_PLACEHOLDER_VALUES = frozenset(
+    {
+        "your_api_key",
+        "your-api-key",
+        "replace_me",
+        "changeme",
+        "none",
+        "null",
+    }
+)
+
+
+class ConfigurationError(Exception):
+    """Raised when application configuration or required environment checks fail."""
+
+
+class AppEnv(StrEnum):
+    """Supported runtime environment modes."""
+
+    DEVELOPMENT = "development"
+    STAGING = "staging"
+    PRODUCTION = "production"
+    TEST = "test"
+
+
+class LogLevel(StrEnum):
+    """Supported logging verbosity levels."""
+
+    DEBUG = "DEBUG"
+    INFO = "INFO"
+    WARNING = "WARNING"
+    ERROR = "ERROR"
+    CRITICAL = "CRITICAL"
+
+
+class ActionType(StrEnum):
+    """Explicit allowlist of supported desktop automation actions."""
+
+    CLICK = "click"
+    DOUBLE_CLICK = "double_click"
+    TYPE = "type"
+    PRESS_KEY = "press_key"
+    SCROLL = "scroll"
+
+
+class WhisperDevice(StrEnum):
+    """Supported inference devices for local faster-whisper transcription."""
+
+    AUTO = "auto"
+    CPU = "cpu"
+    CUDA = "cuda"
+
+
+class WhisperComputeType(StrEnum):
+    """Supported numeric precision modes for local faster-whisper transcription."""
+
+    AUTO = "auto"
+    INT8 = "int8"
+    FLOAT16 = "float16"
+    FLOAT32 = "float32"
+
+
+class AppSettings(BaseSettings):
+    """Application settings loaded from environment variables and `.env`."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    # Gemini API
+    gemini_api_key: SecretStr | None = Field(default=None, validation_alias="GEMINI_API_KEY")
+    gemini_model: str = Field(default="", validation_alias="GEMINI_MODEL")
+
+    # Application
+    app_env: AppEnv = Field(default=AppEnv.DEVELOPMENT, validation_alias="APP_ENV")
+    log_level: LogLevel = Field(default=LogLevel.INFO, validation_alias="LOG_LEVEL")
+
+    # Screen capture
+    screen_monitor_index: int = Field(
+        default=1,
+        ge=0,
+        le=16,
+        validation_alias="SCREEN_MONITOR_INDEX",
+    )
+    screen_capture_fps: int = Field(
+        default=10,
+        ge=1,
+        le=60,
+        validation_alias="SCREEN_CAPTURE_FPS",
+    )
+    screen_change_threshold: float = Field(
+        default=2.0,
+        ge=0.0,
+        le=100.0,
+        validation_alias="SCREEN_CHANGE_THRESHOLD",
+    )
+    frame_max_age_ms: int = Field(
+        default=1500,
+        ge=50,
+        le=60000,
+        validation_alias="FRAME_MAX_AGE_MS",
+    )
+
+    # Voice
+    audio_sample_rate: int = Field(
+        default=16000,
+        ge=8000,
+        le=48000,
+        validation_alias="AUDIO_SAMPLE_RATE",
+    )
+    audio_channels: int = Field(
+        default=1,
+        ge=1,
+        le=2,
+        validation_alias="AUDIO_CHANNELS",
+    )
+    whisper_model: str = Field(default="base", min_length=1, validation_alias="WHISPER_MODEL")
+    whisper_device: WhisperDevice = Field(
+        default=WhisperDevice.AUTO,
+        validation_alias="WHISPER_DEVICE",
+    )
+    whisper_compute_type: WhisperComputeType = Field(
+        default=WhisperComputeType.AUTO,
+        validation_alias="WHISPER_COMPUTE_TYPE",
+    )
+
+    # AI cost controls
+    ai_enabled: bool = Field(default=False, validation_alias="AI_ENABLED")
+    ai_max_calls_per_minute: int = Field(
+        default=6,
+        ge=1,
+        le=120,
+        validation_alias="AI_MAX_CALLS_PER_MINUTE",
+    )
+    ai_max_calls_per_session: int = Field(
+        default=50,
+        ge=1,
+        le=10000,
+        validation_alias="AI_MAX_CALLS_PER_SESSION",
+    )
+    ai_min_request_interval_seconds: float = Field(
+        default=2.0,
+        ge=0.0,
+        le=300.0,
+        validation_alias="AI_MIN_REQUEST_INTERVAL_SECONDS",
+    )
+    ai_max_image_dimension: int = Field(
+        default=1280,
+        ge=64,
+        le=4096,
+        validation_alias="AI_MAX_IMAGE_DIMENSION",
+    )
+    ai_image_jpeg_quality: int = Field(
+        default=65,
+        ge=1,
+        le=100,
+        validation_alias="AI_IMAGE_JPEG_QUALITY",
+    )
+    ai_request_timeout_seconds: float = Field(
+        default=15.0,
+        gt=0.0,
+        le=120.0,
+        validation_alias="AI_REQUEST_TIMEOUT_SECONDS",
+    )
+
+    # Execution safety
+    execution_enabled: bool = Field(default=False, validation_alias="EXECUTION_ENABLED")
+    require_action_confirmation: bool = Field(
+        default=True,
+        validation_alias="REQUIRE_ACTION_CONFIRMATION",
+    )
+    max_command_age_ms: int = Field(
+        default=1500,
+        ge=50,
+        le=60000,
+        validation_alias="MAX_COMMAND_AGE_MS",
+    )
+    allowed_actions: Annotated[tuple[ActionType, ...], NoDecode] = Field(
+        default=(
+            ActionType.CLICK,
+            ActionType.DOUBLE_CLICK,
+            ActionType.TYPE,
+            ActionType.PRESS_KEY,
+            ActionType.SCROLL,
+        ),
+        validation_alias="ALLOWED_ACTIONS",
+    )
+
+    # Benchmarking
+    benchmark_enabled: bool = Field(default=True, validation_alias="BENCHMARK_ENABLED")
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _normalize_log_level(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+    @field_validator("app_env", "whisper_device", "whisper_compute_type", mode="before")
+    @classmethod
+    def _normalize_lowercase_enums(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("gemini_model", "whisper_model", mode="before")
+    @classmethod
+    def _strip_strings(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @field_validator("gemini_api_key", mode="before")
+    @classmethod
+    def _blank_secret_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("allowed_actions", mode="before")
+    @classmethod
+    def _parse_allowed_actions(cls, value: object) -> tuple[ActionType, ...]:
+        if isinstance(value, str):
+            raw_items: list[str | ActionType] = [
+                item.strip() for item in value.split(",") if item.strip()
+            ]
+        elif isinstance(value, (list, tuple, set)):
+            raw_items = [
+                item if isinstance(item, ActionType) else str(item).strip()
+                for item in value
+                if isinstance(item, ActionType) or str(item).strip()
+            ]
+        else:
+            raise ValueError("ALLOWED_ACTIONS must be a comma-separated string or sequence.")
+
+        if not raw_items:
+            raise ValueError("ALLOWED_ACTIONS must include at least one valid action.")
+
+        parsed: list[ActionType] = []
+        for item in raw_items:
+            action = item if isinstance(item, ActionType) else ActionType(item)
+            if action not in parsed:
+                parsed.append(action)
+        return tuple(parsed)
+
+    @model_validator(mode="after")
+    def _validate_ai_requirements(self) -> AppSettings:
+        if self.ai_enabled:
+            raw_key = self.gemini_api_key.get_secret_value().strip() if self.gemini_api_key else ""
+            if not raw_key or raw_key.lower() in _PLACEHOLDER_VALUES:
+                raise ValueError(
+                    "GEMINI_API_KEY is required and cannot be a placeholder when AI_ENABLED=true."
+                )
+            if not self.gemini_model:
+                raise ValueError("GEMINI_MODEL is required when AI_ENABLED=true.")
+        return self
+
+    def get_gemini_api_key_value(self) -> str | None:
+        """Return the raw API key only for authenticated client construction."""
+        if self.gemini_api_key is None:
+            return None
+        value = self.gemini_api_key.get_secret_value().strip()
+        return value or None
+
+    def secret_values(self) -> tuple[str, ...]:
+        """Return active secret strings for log/exception redaction filters."""
+        key = self.get_gemini_api_key_value()
+        return (key,) if key else ()
+
+    def safe_summary(self) -> dict[str, object]:
+        """Return a credential-safe configuration dictionary suitable for logging."""
+        has_key = self.get_gemini_api_key_value() is not None
+        return {
+            "app_env": self.app_env.value,
+            "log_level": self.log_level.value,
+            "gemini_api_key": REDACTED_PLACEHOLDER if has_key else "<unset>",
+            "gemini_model": self.gemini_model or "<unset>",
+            "ai_enabled": self.ai_enabled,
+            "ai_max_calls_per_minute": self.ai_max_calls_per_minute,
+            "ai_max_calls_per_session": self.ai_max_calls_per_session,
+            "ai_min_request_interval_seconds": self.ai_min_request_interval_seconds,
+            "ai_max_image_dimension": self.ai_max_image_dimension,
+            "ai_image_jpeg_quality": self.ai_image_jpeg_quality,
+            "ai_request_timeout_seconds": self.ai_request_timeout_seconds,
+            "execution_enabled": self.execution_enabled,
+            "require_action_confirmation": self.require_action_confirmation,
+            "max_command_age_ms": self.max_command_age_ms,
+            "allowed_actions": [action.value for action in self.allowed_actions],
+            "screen_monitor_index": self.screen_monitor_index,
+            "screen_capture_fps": self.screen_capture_fps,
+            "screen_change_threshold": self.screen_change_threshold,
+            "frame_max_age_ms": self.frame_max_age_ms,
+            "whisper_model": self.whisper_model,
+            "whisper_device": self.whisper_device.value,
+            "whisper_compute_type": self.whisper_compute_type.value,
+            "benchmark_enabled": self.benchmark_enabled,
+        }
+
+
+def validate_required_env_vars(
+    required_vars: Iterable[str],
+    *,
+    env_file: Path | str | None = ".env",
+) -> None:
+    """Verify that specified environment variables are present and non-empty."""
+    file_values: dict[str, str | None] = {}
+    if env_file is not None and Path(env_file).is_file():
+        file_values = dotenv_values(env_file)
+
+    missing: list[str] = []
+    for var_name in required_vars:
+        env_val = os.environ.get(var_name)
+        file_val = file_values.get(var_name)
+        effective = env_val if env_val is not None else file_val
+        if effective is None or not str(effective).strip():
+            missing.append(var_name)
+
+    if missing:
+        raise ConfigurationError(
+            "Missing required environment variable(s): " + ", ".join(sorted(missing))
+        )
+
+
+def load_settings(
+    env_file: Path | str | None = ".env",
+    *,
+    require_env_vars: Iterable[str] = (),
+) -> AppSettings:
+    """Load and validate application settings without exposing credentials in errors."""
+    if require_env_vars:
+        validate_required_env_vars(require_env_vars, env_file=env_file)
+
+    resolved_env_file = str(env_file) if env_file is not None and Path(env_file).is_file() else None
+    try:
+        return AppSettings(_env_file=resolved_env_file)
+    except ValidationError as exc:
+        raw_secret = os.environ.get("GEMINI_API_KEY", "")
+        secrets = (raw_secret,) if raw_secret else ()
+        sanitized = redact_text(str(exc), secrets=secrets)
+        raise ConfigurationError(f"Invalid application configuration:\n{sanitized}") from None

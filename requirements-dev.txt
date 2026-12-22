@@ -1,0 +1,6 @@
+# SkyPilot AI — Development & QA Dependencies
+# Install alongside core foundation (`pip install -e ".[dev]"`) or full runtime (`pip install -r requirements-dev.txt`)
+pytest>=8.3,<10.0
+pytest-asyncio>=0.25,<2.0
+pytest-mock>=3.14,<4.0
+ruff>=0.9,<1.0
