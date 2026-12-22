@@ -9,7 +9,14 @@ from pathlib import Path
 from typing import Annotated
 
 from dotenv import dotenv_values
-from pydantic import AliasChoices, Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    Field,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from app.monitoring.logger import REDACTED_PLACEHOLDER, redact_text
@@ -284,7 +291,9 @@ class AppSettings(BaseSettings):
             return value.strip().upper()
         return value
 
-    @field_validator("app_env", "whisper_device", "whisper_compute_type", "vad_backend", mode="before")
+    @field_validator(
+        "app_env", "whisper_device", "whisper_compute_type", "vad_backend", mode="before"
+    )
     @classmethod
     def _normalize_lowercase_enums(cls, value: object) -> object:
         if isinstance(value, str):

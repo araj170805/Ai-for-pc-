@@ -6,7 +6,7 @@ import asyncio
 import logging
 
 from app.core.config import AppSettings
-from app.core.events import LatestFrameBuffer, LoopName
+from app.core.events import AsyncEventBus, LatestFrameBuffer, LoopName
 from app.core.state import AgentLifecycleState, SessionBudgetLimiter, SharedState
 from app.execution.keyboard import KeyboardExecutor
 from app.execution.mouse import MouseExecutor
@@ -40,11 +40,22 @@ class Orchestrator:
         )
         self.state = SharedState(budget_limiter=self.budget_limiter)
         self.frame_buffer = LatestFrameBuffer()
+        self.event_bus = AsyncEventBus(maxsize=64)
         self.command_queue: asyncio.Queue[ComputerCommand] = asyncio.Queue(maxsize=8)
 
-        self.screen_observer = ScreenObserver(settings=settings, metrics=self.metrics)
-        self.voice_listener = VoiceListener(settings=settings, metrics=self.metrics)
+        self.screen_observer = ScreenObserver(
+            settings=settings,
+            metrics=self.metrics,
+            frame_buffer=self.frame_buffer,
+        )
         self.intent_manager = IntentManager(state=self.state)
+        self.voice_listener = VoiceListener(
+            settings=settings,
+            metrics=self.metrics,
+            intent_manager=self.intent_manager,
+            event_bus=self.event_bus,
+        )
+        self.audio_observer = self.voice_listener.observer
         self.gemini_client = GeminiClient(
             settings=settings,
             budget_limiter=self.budget_limiter,
@@ -122,6 +133,7 @@ class Orchestrator:
         self.mouse_executor.emergency_release()
         self.keyboard_executor.emergency_release()
         self.frame_buffer.clear()
+        await self.audio_observer.close()
         await self.stop()
 
     async def _observe_loop(self) -> None:

@@ -4,8 +4,8 @@
 
 This document clearly distinguishes what is **IMPLEMENTED** in the current foundation versus what is **PLANNED** for upcoming milestones:
 
-- **IMPLEMENTED**: Configuration & secret validation (`app/core/config.py`), latest-frame-wins & bounded event buffers (`app/core/events.py`), shared async state / intent versioning / session budget limiter (`app/core/state.py`), orchestrator lifecycle & emergency stop (`app/core/orchestrator.py`), **Phase 1 local screen perception (`app/perception/screen.py` via `mss.MSS()` + OpenCV grayscale change detection)**, strict command schema (`app/intelligence/commands.py`), image resize/JPEG payload compression & error classifier (`app/intelligence/gemini.py`), pre-execution safety validator (`app/execution/validator.py`), secret-redacting logger & `perf_counter`/`perf_counter_ns` metrics (`app/monitoring/`).
-- **PLANNED**: Orchestrator `_observe_loop` wiring, live `sounddevice` + `faster-whisper` audio loop (`VoiceListener.listen_once`), live `google-genai` network request (`GeminiClient.infer_actions`), and live `PyAutoGUI` mouse/keyboard dispatch (`MouseExecutor.execute`, `KeyboardExecutor.execute`).
+- **IMPLEMENTED**: Configuration & secret validation (`app/core/config.py`), latest-frame-wins & bounded event buffers (`app/core/events.py`), shared async state / intent versioning / session budget limiter (`app/core/state.py`), orchestrator lifecycle & emergency stop (`app/core/orchestrator.py`), **Phase 1 local screen perception (`app/perception/screen.py` via `mss.MSS()` + OpenCV grayscale change detection)**, **Phase 2 local voice perception (`app/perception/audio.py` + `app/perception/vad.py` via `sounddevice`, Silero ONNX/WebRTC VAD, and lazy `faster-whisper`)**, strict command schema (`app/intelligence/commands.py`), image resize/JPEG payload compression & error classifier (`app/intelligence/gemini.py`), pre-execution safety validator (`app/execution/validator.py`), secret-redacting logger & `perf_counter`/`perf_counter_ns` metrics (`app/monitoring/`).
+- **PLANNED**: Full 4-loop integration in `Orchestrator` (`_observe_loop`, `_listen_loop`, `_infer_loop`, `_execute_loop`), live `google-genai` network request (`GeminiClient.infer_actions`), and live `PyAutoGUI` mouse/keyboard dispatch (`MouseExecutor.execute`, `KeyboardExecutor.execute`).
 
 ---
 
@@ -16,7 +16,7 @@ SkyPilot AI separates perception, speech recognition, multimodal reasoning, and 
 ```mermaid
 flowchart TD
     Screen["Windows 11 Desktop Screen"] -->|"IMPLEMENTED: MSS Capture"| Observe["OBSERVE Loop (ScreenObserver)"]
-    Mic["Microphone Audio"] -->|"PLANNED: sounddevice + faster-whisper"| Listen["LISTEN Loop (VoiceListener)"]
+    Mic["Microphone Audio"] -->|"IMPLEMENTED: sounddevice + VAD + faster-whisper"| Listen["LISTEN Loop (AudioObserver)"]
 
     Observe -->|"IMPLEMENTED: LatestFrameBuffer (cap=1)"| Shared["SharedState & Buffers"]
     Listen -->|"IMPLEMENTED: IntentManager (intent_version++)"| Shared
@@ -44,7 +44,7 @@ flowchart TD
 | `app/core/state.py` | IMPLEMENTED | Holds `SharedState` (`asyncio.Lock`), monotonic `intent_version`, `emergency_stop_event`, and `SessionBudgetLimiter`. |
 | `app/core/orchestrator.py` | IMPLEMENTED (skeleton) | Starts/stops the 4 async tasks, wires components, and executes `emergency_stop()`. |
 | `app/perception/screen.py` | IMPLEMENTED | Captures Windows monitors via dedicated `mss.MSS()` worker, computes OpenCV grayscale diff & 3-tier change levels, publishes to `LatestFrameBuffer`. |
-| `app/perception/audio.py` | BOUNDARY + HELPERS | Whisper CPU/CUDA runtime resolver implemented; live `sounddevice` + `faster-whisper` loop planned. |
+| `app/perception/audio.py` & `vad.py` | IMPLEMENTED | Explicit mic activation, `sounddevice` capture into bounded `AudioFrameBuffer`, Silero ONNX/WebRTC VAD segmentation, lazy `faster-whisper` STT (CPU `int8` + CUDA fallback), transcript validation, and `IntentManager` updates. |
 | `app/intelligence/commands.py` | IMPLEMENTED | Strict Pydantic v2 `ComputerCommand` (`extra="forbid"`) and `CommandBatch` schemas. |
 | `app/intelligence/intent.py` | IMPLEMENTED | Updates `intent_version` on new instructions and checks whether prior versions are superseded. |
 | `app/intelligence/gemini.py` | BOUNDARY + GUARDS | Preflight checks, budget/cooldown gating, Pillow resize/JPEG prep, and error classification implemented; live SDK call planned. |
@@ -194,7 +194,7 @@ Because Gemini API credits are strictly limited, SkyPilot AI embeds cost protect
 | 2 | Zero API calls at startup | `main.py` and `Orchestrator.start_dry_run()` never invoke `GeminiClient.infer_actions`. | IMPLEMENTED |
 | 3 | Do not send every screenshot | `OBSERVE` filters frames locally before `INFER` wakes. | DESIGNED / BOUNDARY |
 | 4 | Local OpenCV change detection | `ScreenObserver` + `cv2.absdiff` + `SCREEN_CHANGE_THRESHOLD` filter static/minor frames locally. | IMPLEMENTED |
-| 5 | Local speech recognition | `VoiceListener` targets local `faster-whisper` with CPU fallback rather than cloud STT. | BOUNDARY / PLANNED |
+| 5 | Local speech recognition | `AudioObserver` + `VoiceActivityDetector` + `SpeechTranscriber` run locally with CPU `int8` fallback (no cloud audio). | IMPLEMENTED |
 | 6 | Send frames only on new decision | `INFER` only runs when active intent + new visual change or post-action verification requires it. | PLANNED |
 | 7 | Resize images before submission | `prepare_image_for_api()` downscales longest edge to `AI_MAX_IMAGE_DIMENSION`. | IMPLEMENTED |
 | 8 | JPEG compression | `prepare_image_for_api()` encodes optimized JPEG at `AI_IMAGE_JPEG_QUALITY`. | IMPLEMENTED |

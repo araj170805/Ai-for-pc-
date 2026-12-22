@@ -4,7 +4,7 @@
 
 SkyPilot AI is an asynchronous, safety-first Python engineering foundation for a desktop AI agent that observes the Windows 11 screen, listens to live voice instructions locally, reasons over desktop state with Google Gemini, and dispatches strictly validated mouse and keyboard actions.
 
-> **Current Milestone**: **Phase 1 — Local Screen Perception Engine (`IMPLEMENTED`)** on top of the validated project foundation. Live Windows desktop capture (`MSS`) and OpenCV local change detection are working locally with zero Gemini API calls, microphone access, or mouse/keyboard execution. Voice transcription, Gemini inference, PyAutoGUI automation, and full 4-loop orchestration remain `PLANNED`.
+> **Current Milestone**: **Phase 1 (Screen Perception Engine — Audited) + Phase 2 (Local Voice Perception Engine)** are `IMPLEMENTED` and `TESTED` locally with zero Gemini API calls or mouse/keyboard execution. Gemini inference (`INFER`), PyAutoGUI automation (`EXECUTE`), and full 4-loop orchestration remain `PLANNED`.
 
 ---
 
@@ -29,10 +29,14 @@ SkyPilot AI establishes a four-loop concurrent architecture (`OBSERVE`, `LISTEN`
 
 ## Core Features
 
-### Implemented in Phase 1 (Screen Perception Engine + Foundation)
+### Implemented in Phase 1 & Phase 2 (Screen + Voice Perception + Foundation)
 - **Local Screen Perception (`app/perception/screen.py`)**: `ScreenObserver` with Windows monitor selection, dedicated single-thread `mss.MSS()` GDI worker, `time.perf_counter_ns()` timestamps/latencies, monotonic `frame_id`, OpenCV BGRA->grayscale conversion, downsampled `absdiff` change detection (`UNCHANGED`, `MINOR`, `SIGNIFICANT`), duplicate-frame skipping, conditional JPEG encoding, and `LatestFrameBuffer` publishing.
-- **Live Local Observation Demo (`main.py --observe-demo`)**: Captures real Windows desktop frames until `Ctrl+C`, reporting frame ID, resolution, FPS, change classification, capture/processing latency, and buffer replacement count without touching Gemini or desktop input.
-- **Screen Benchmark (`benchmarks/screen_benchmark.py`)**: Reproducible `time.perf_counter_ns()` benchmark supporting separated `--mode mock` and `--mode hardware` runs.
+- **Local Voice Perception (`app/perception/audio.py`, `app/perception/vad.py`)**: `AudioObserver` requiring explicit activation (`AUDIO_ENABLED=true` or interactive/CLI opt-in), non-blocking `sounddevice.InputStream` capture, thread-safe bounded `AudioFrameBuffer` (drop-oldest on saturation), local VAD (`Silero ONNX` via `onnxruntime` primary / `webrtcvad` fallback), stateful `SpeechSegmenter` (pre-roll, min-speech, silence hysteresis, post-roll, max segment duration), lazy-loaded `faster-whisper` (`SpeechTranscriber` on CPU `int8` default or optional CUDA `float16` with automatic CPU fallback), hallucination/duplicate filtering, and `IntentManager` integration updating `SharedState.intent_version`.
+- **Live Local Demos (`main.py`)**:
+  - `--observe-demo`: captures real Windows desktop frames until `Ctrl+C` (no Gemini, no desktop execution).
+  - `--list-audio-devices`: lists local microphone input devices safely without recording.
+  - `--listen-demo`: prompts for explicit microphone activation (or `--activate-mic`), runs local VAD + `faster-whisper`, and displays transcripts + latencies without executing commands or calling cloud APIs.
+- **Benchmarks (`benchmarks/screen_benchmark.py`, `benchmarks/audio_benchmark.py`)**: Reproducible `time.perf_counter_ns()` benchmarks for screen perception (`--mode mock` / `--mode hardware`) and local VAD/buffer pipeline (`--backend silero` / `--backend webrtc`).
 - **Validated Configuration (`app/core/config.py`)**: Pydantic v2 `BaseSettings` loading `.env` with bounds checking, `SecretStr` API key protection, credential requirement checks when `AI_ENABLED=true`, and `safe_summary()` redaction.
 - **Four-Loop Coordinator Skeleton (`app/core/orchestrator.py`)**: Lifecycle management, graceful cancellation, and `emergency_stop()` with input release hooks.
 - **Latest-Frame-Wins & Bounded Event Bus (`app/core/events.py`)**: Single-slot `LatestFrameBuffer` and bounded drop-oldest `AsyncEventBus`.
@@ -42,10 +46,9 @@ SkyPilot AI establishes a four-loop concurrent architecture (`OBSERVE`, `LISTEN`
 - **Secret-Redacting Monitoring (`app/monitoring/`)**: `SecretRedactingFilter` log scrubbing, optional JSON logging, and `time.perf_counter()` / `time.perf_counter_ns()` stage metrics without fabricated token counts.
 
 ### Planned for Upcoming Milestones
-- Live microphone VAD + local `faster-whisper` transcription with CPU fallback (`LISTEN`).
 - Live `google-genai` multimodal reasoning + `usage_metadata` capture (`INFER`).
 - Live `PyAutoGUI` mouse/keyboard dispatch with `FAILSAFE=True` (`EXECUTE`).
-- Full four-loop integration inside `Orchestrator`.
+- Full four-loop coordination inside `Orchestrator`.
 
 ---
 
@@ -64,7 +67,7 @@ SkyPilot AI establishes a four-loop concurrent architecture (`OBSERVE`, `LISTEN`
 | :--- | :--- | :--- |
 | **Core Runtime** | Python 3.12 (`>=3.11,<3.14`), `asyncio`, `pydantic`, `pydantic-settings`, `python-dotenv` | Active in `.venv` |
 | **Screen Perception** | `mss`, `opencv-python`, `numpy`, `pillow` | Active in `.venv` (`vision` extra installed) |
-| **Voice Perception** | `sounddevice`, `faster-whisper` (CPU fallback + optional CUDA) | `voice` extra defined |
+| **Voice Perception** | `sounddevice`, `faster-whisper`, `webrtcvad-wheels` (CPU `int8` default + optional CUDA `float16`) | Active in `.venv` (`voice` extra installed) |
 | **Multimodal AI** | `google-genai` (Gemini API) | `ai` extra defined |
 | **Desktop Automation** | `pyautogui` | `automation` extra defined |
 | **Monitoring & QA** | `logging`, `time.perf_counter`, `pytest`, `pytest-asyncio`, `pytest-mock`, `ruff` | Active in `.venv` |
@@ -76,7 +79,7 @@ SkyPilot AI establishes a four-loop concurrent architecture (`OBSERVE`, `LISTEN`
 ```mermaid
 flowchart TD
     Screen["Windows 11 Display"] -->|"IMPLEMENTED: MSS + OpenCV Diff"| Observe["OBSERVE Loop (ScreenObserver)"]
-    Mic["Microphone"] -->|"PLANNED: sounddevice + faster-whisper"| Listen["LISTEN Loop"]
+    Mic["Microphone"] -->|"IMPLEMENTED: sounddevice + VAD + faster-whisper"| Listen["LISTEN Loop (AudioObserver)"]
     Observe -->|"LatestFrameBuffer (size 1)"| State["SharedState & SessionBudgetLimiter"]
     Listen -->|"intent_version++"| State
     State -->|"Fresh frame + active intent"| Infer["INFER Loop"]
@@ -90,7 +93,7 @@ flowchart TD
 ### Four-Loop Explanation
 
 1. **`OBSERVE` (`app/perception/screen.py`)**: Captures desktop frames at configured FPS, computes local change ratio, and pushes changed frames into `LatestFrameBuffer`.
-2. **`LISTEN` (`app/perception/audio.py`)**: Captures microphone audio and transcribes locally with `faster-whisper` (CPU `int8` fallback or optional CUDA), advancing `SharedState.intent_version`.
+2. **`LISTEN` (`app/perception/audio.py`, `app/perception/vad.py`)**: Captures microphone audio on explicit opt-in via `sounddevice`, buffers blocks in bounded `AudioFrameBuffer`, segments speech with Silero ONNX / WebRTC VAD, transcribes locally with `faster-whisper` (CPU `int8` fallback or optional CUDA `float16`), and updates `SharedState.intent_version` only for validated non-duplicate instructions.
 3. **`INFER` (`app/intelligence/gemini.py`)**: Wakes on frame/intent events, enforces `AI_ENABLED`, cooldowns, rate/session caps, and deduplication, prepares resized JPEG payloads, and requests structured `CommandBatch` outputs.
 4. **`EXECUTE` (`app/execution/`)**: Validates every command through `ActionValidator` (allowlist, age, intent version, coordinates, confirmation, emergency stop) before dispatching mouse/keyboard events.
 
@@ -127,7 +130,8 @@ skypilot-ai/
 │   ├── perception/
 │   │   ├── __init__.py
 │   │   ├── audio.py
-│   │   └── screen.py
+│   │   ├── screen.py
+│   │   └── vad.py
 │   ├── intelligence/
 │   │   ├── __init__.py
 │   │   ├── commands.py
@@ -147,12 +151,16 @@ skypilot-ai/
 │   ├── unit/
 │   └── integration/
 ├── benchmarks/
-│   └── README.md
+│   ├── README.md
+│   ├── audio_benchmark.py
+│   └── screen_benchmark.py
 ├── artifacts/
 │   └── .gitkeep
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   ├── DEVELOPMENT.md
+│   ├── PHASE_1_AUDIT.md
+│   ├── PHASE_2_DESIGN.md
 │   └── SECURITY.md
 ├── .env.example
 ├── .gitignore
@@ -184,11 +192,13 @@ uv venv --python 3.12 .venv
 
 ### Dependency Installation
 
-Install the foundation, QA, and Phase 1 vision dependencies (`mss` + `opencv-python`, no large ML models or CUDA binaries):
+Install the foundation, QA, Phase 1 vision, and Phase 2 local voice dependencies (no PyTorch or CUDA toolkits required for CPU `int8` mode):
 
 ```powershell
-uv pip install --python .venv\Scripts\python.exe -e ".[vision,dev]"
+uv pip install --python .venv\Scripts\python.exe -e ".[vision,voice,dev]"
 ```
+
+> **Note on Whisper Model Weights & Optional CUDA**: `faster-whisper` lazily downloads model weights (e.g., `base`, ~145 MB) from Hugging Face on the first live transcription unless already cached locally (`WHISPER_LOCAL_FILES_ONLY=true` disables downloads). CPU `int8` works out of the box; `WHISPER_DEVICE=cuda` (`float16`) requires compatible NVIDIA cuBLAS/cuDNN runtime libraries and automatically falls back to CPU `int8` when `WHISPER_DEVICE=auto`.
 
 When ready to implement and run live capture, voice, Gemini, and desktop automation:
 
@@ -230,6 +240,15 @@ When ready to implement and run live capture, voice, Gemini, and desktop automat
 # Run bounded 2-second screen observation demo on primary monitor
 .venv\Scripts\python.exe main.py --observe-demo --duration 2 --monitor 1
 
+# List available local microphones (does not record audio)
+.venv\Scripts\python.exe main.py --list-audio-devices
+
+# Run live local voice perception demo (prompts for explicit mic activation; no AI or execution)
+.venv\Scripts\python.exe main.py --listen-demo
+
+# Run non-interactive 10-second voice demo with explicit opt-in flag
+.venv\Scripts\python.exe main.py --listen-demo --activate-mic --duration 10
+
 # Emit structured JSON logs
 .venv\Scripts\python.exe main.py --json-logs
 ```
@@ -254,7 +273,11 @@ Observation summary: captured=4, published=1, unchanged=3, minor=0, significant=
 
 # Run opt-in real Windows display hardware smoke test
 $env:SKYPILOT_RUN_HARDWARE_TESTS="1"
-.venv\Scripts\python.exe -m pytest -m hardware -s
+.venv\Scripts\python.exe -m pytest tests/integration/test_screen_hardware_smoke.py -m hardware -s
+
+# Run opt-in real Windows microphone hardware smoke test (captures brief sample in memory only)
+$env:SKYPILOT_RUN_HARDWARE_TESTS="1"
+.venv\Scripts\python.exe -m pytest tests/integration/test_audio_hardware_smoke.py -m hardware -s
 
 # Run Ruff lint and formatting checks
 .venv\Scripts\python.exe -m ruff check .
@@ -269,6 +292,10 @@ $env:SKYPILOT_RUN_HARDWARE_TESTS="1"
 
 # Real Windows MSS desktop capture benchmark
 .venv\Scripts\python.exe benchmarks/screen_benchmark.py --mode hardware --iterations 60
+
+# Local VAD + audio buffer latency benchmark (Silero ONNX / WebRTC, no mic required)
+.venv\Scripts\python.exe benchmarks/audio_benchmark.py --backend silero --iterations 200
+.venv\Scripts\python.exe benchmarks/audio_benchmark.py --backend webrtc --iterations 200
 ```
 
 See [benchmarks/README.md](benchmarks/README.md) for measurement methodology and recorded results.
@@ -287,22 +314,24 @@ See [benchmarks/README.md](benchmarks/README.md) for measurement methodology and
 
 ## Current Implementation Status, Limitations & Roadmap
 
-- **Current Status**: Phase 1 (`ScreenObserver` local MSS capture + OpenCV change detection + `LatestFrameBuffer` + CLI demo + reproducible benchmarks) and the core foundation/safety architecture are `IMPLEMENTED` and `TESTED`. Live voice STT (`LISTEN`), Gemini inference (`INFER`), PyAutoGUI dispatch (`EXECUTE`), and full 4-loop orchestration remain `PLANNED`.
+- **Current Status**: Phase 1 (`ScreenObserver` local MSS capture + OpenCV change detection + audit fixes) and Phase 2 (`AudioObserver` + `AudioFrameBuffer` + Silero ONNX/WebRTC VAD + `SpeechSegmenter` + lazy `faster-whisper` STT + `IntentManager` integration) are `IMPLEMENTED` and `TESTED`. Gemini inference (`INFER`), PyAutoGUI dispatch (`EXECUTE`), and full 4-loop orchestration remain `PLANNED`.
 - **Known Limitations**:
-  - `ScreenObserver` operates standalone (`main.py --observe-demo`); wiring it into `Orchestrator._observe_loop()` is deferred until the remaining loops are ready.
+  - `ScreenObserver` and `AudioObserver` run via dedicated CLI demos (`--observe-demo`, `--listen-demo`) and test suites; wiring all four concurrent loops inside `Orchestrator` is deferred to the full integration phase.
   - Mean absolute pixel difference (`SCREEN_CHANGE_THRESHOLD`) can classify small localized UI edits (e.g., a 1-character text change or small icon toggle) as `minor` if total screen area changed is small, while full-screen scrolling triggers `significant`.
   - `mss` captures physical pixels; Windows per-monitor DPI scaling (e.g., 125%/150%) will need coordinate normalization when `EXECUTE` is implemented.
+  - `faster-whisper` requires downloading model weights (~145 MB for `base`) on first live transcription unless pre-cached; CUDA acceleration requires matching NVIDIA cuBLAS/cuDNN DLLs (otherwise `WHISPER_DEVICE=auto` falls back to CPU `int8`).
 - **Future Improvements**:
-  1. Implement `sounddevice` + `faster-whisper` local voice pipeline (`LISTEN`).
-  2. Implement `google-genai` structured output client with real `usage_metadata` logging (`INFER`).
-  3. Implement `PyAutoGUI` execution with confirmation UI/hotkey, DPI calibration, and emergency-stop global hotkey (`EXECUTE`).
-  4. Wire all four loops together inside `Orchestrator`.
+  1. Implement `google-genai` structured output client with real `usage_metadata` logging (`INFER`).
+  2. Implement `PyAutoGUI` execution with confirmation UI/hotkey, DPI calibration, and emergency-stop global hotkey (`EXECUTE`).
+  3. Wire all four loops (`OBSERVE`, `LISTEN`, `INFER`, `EXECUTE`) inside `Orchestrator`.
 
 ---
 
 ## Documentation Index
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System design, 4-loop concurrency, Mermaid diagrams, and 18-point API cost protection architecture.
+- [docs/PHASE_1_AUDIT.md](docs/PHASE_1_AUDIT.md) — Phase 1 code, security, and performance audit findings and resolutions.
+- [docs/PHASE_2_DESIGN.md](docs/PHASE_2_DESIGN.md) — Phase 2 local voice perception architecture, VAD state machine, concurrency, and privacy design.
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — Windows 11 environment setup, VS Code config, testing, and troubleshooting.
 - [docs/SECURITY.md](docs/SECURITY.md) — Credential hygiene, privacy boundaries, and desktop safety gates.
 - [AGENTS.md](AGENTS.md) — Engineering rules for future coding agent sessions.

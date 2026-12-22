@@ -31,9 +31,29 @@
 - **Processing Latency (ms)**: `avg=10.055`, `p50=9.808`, `p95=12.048`, `max=16.096` (every frame changed & JPEG-encoded)
 - **Frame Replacements (`LatestFrameBuffer.dropped_frames`)**: `59` of `60` published
 
+## Audio VAD & Buffer Benchmark (`benchmarks/audio_benchmark.py`)
+
+`benchmarks/audio_benchmark.py` measures real `time.perf_counter_ns()` per-block processing latency across `AudioFrameBuffer`, `VoiceActivityDetector` (`Silero ONNX` or `WebRTC VAD`), and `SpeechSegmenter` using synthetic audio blocks (no microphone activation or Whisper weight downloads).
+
+### Commands
+
+```powershell
+.venv\Scripts\python.exe benchmarks/audio_benchmark.py --backend silero --iterations 200
+.venv\Scripts\python.exe benchmarks/audio_benchmark.py --backend webrtc --iterations 200
+```
+
+### Observed Measurements (2026-12-22, Windows 11, CPU Execution, 200 Iterations)
+
+- **Silero VAD ONNX (`--backend silero`, `32 ms` blocks, `6.4s` simulated audio)**:
+  - `per_block_latency_ms`: `avg=0.2069`, `p50=0.1895`, `p95=0.2970`, `max=0.6768`
+  - `wall_elapsed_s`: `0.0421s` (`151.91x` realtime)
+- **WebRTC VAD (`--backend webrtc`, `20 ms` blocks, `4.0s` simulated audio)**:
+  - `per_block_latency_ms`: `avg=0.0284`, `p50=0.0214`, `p95=0.0350`, `max=0.7562`
+  - `wall_elapsed_s`: `0.0062s` (`648.17x` realtime)
+
 ## Planned Benchmarks for Future Phases
 
-1. **Local Voice Transcription Latency (`LISTEN`)**: End-of-speech to final transcript latency (ms) for CPU (`int8`) vs optional CUDA (`float16`).
+1. **Local Whisper Transcription Latency (`LISTEN` Hardware STT)**: End-of-speech to final transcript latency (ms) on real voice utterances for CPU (`int8`) vs CUDA (`float16`).
 2. **API Payload Compression (`INFER`)**: Raw frame byte size vs resized/JPEG byte size via `prepare_image_for_api` and provider-reported `usage_metadata` token counts.
 3. **Validation Gate Latency (`EXECUTE`)**: `ComputerCommand` + `ActionValidator` timing under stale-version and expired-age cases.
 

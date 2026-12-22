@@ -20,7 +20,7 @@ SkyPilot AI is a real-time multimodal computer-use AI agent for **Windows 11** b
 - **Language / Runtime**: Python 3.12 (`.venv` via `uv`, compatible with Python `>=3.11,<3.14`)
 - **Core & Validation**: `asyncio`, `pydantic`, `pydantic-settings`, `python-dotenv`, `numpy`, `pillow`
 - **Screen Perception (`vision` extra — active in `.venv`)**: `mss`, `opencv-python`
-- **Voice Perception (optional `voice` extra)**: `sounddevice`, `faster-whisper` (CPU fallback required; CUDA optional)
+- **Voice Perception (`voice` extra — active in `.venv`)**: `sounddevice`, `faster-whisper`, `webrtcvad-wheels` (CPU `int8` fallback required; CUDA optional)
 - **Multimodal AI (optional `ai` extra)**: `google-genai`
 - **Desktop Automation (optional `automation` extra)**: `pyautogui`
 - **QA & Tooling**: `pytest`, `pytest-asyncio`, `pytest-mock`, `ruff`, `git`
@@ -58,6 +58,7 @@ docs/              # ARCHITECTURE.md, DEVELOPMENT.md, SECURITY.md
 5. **CPU Fallback Required**: Optional NVIDIA GPU acceleration must never prevent CPU execution.
 6. **Windows MSS GDI Thread Affinity**: `ScreenObserver` must run `mss.MSS()` initialization, `grab()`, and `close()` on a single dedicated worker thread (`max_workers=1`) so Windows GDI handles never cross threads, and must release resources in `finally:` on cancellation.
 7. **Three-Tier Change Filtering**: `app/perception/screen.py` must classify frames as `UNCHANGED`, `MINOR`, or `SIGNIFICANT` on downsampled grayscale arrays and skip full-frame encoding on unchanged/minor frames.
+8. **Explicit Microphone Privacy & Bounded Audio**: `AudioObserver` (`app/perception/audio.py`) must remain disabled unless `AUDIO_ENABLED=true` or explicit CLI opt-in is given, must never run VAD/Whisper inside PortAudio callbacks, must bound buffering via `AudioFrameBuffer`, and must update `SharedState.intent_version` only for validated non-duplicate instructions.
 
 ---
 

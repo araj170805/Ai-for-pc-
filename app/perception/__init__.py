@@ -1,6 +1,22 @@
-"""Screen and voice perception boundaries for SkyPilot AI."""
+"""Screen and voice perception engines for SkyPilot AI."""
 
-from app.perception.audio import VoiceListener
+from app.perception.audio import (
+    AudioCaptureError,
+    AudioDeviceError,
+    AudioDeviceInfo,
+    AudioFrame,
+    AudioFrameBuffer,
+    AudioObserver,
+    AudioObserverStats,
+    AudioPermissionError,
+    AudioTranscriptionError,
+    SpeechTranscriber,
+    TranscriptResult,
+    VoiceListener,
+    list_input_devices,
+    resolve_input_device,
+    validate_transcript_result,
+)
 from app.perception.screen import (
     InvalidMonitorError,
     MonitorInfo,
@@ -8,12 +24,38 @@ from app.perception.screen import (
     ScreenObserver,
     ScreenObserverStats,
 )
+from app.perception.vad import (
+    SpeechSegment,
+    SpeechSegmenter,
+    VadDecision,
+    VadError,
+    VoiceActivityDetector,
+)
 
 __all__ = [
+    "AudioCaptureError",
+    "AudioDeviceError",
+    "AudioDeviceInfo",
+    "AudioFrame",
+    "AudioFrameBuffer",
+    "AudioObserver",
+    "AudioObserverStats",
+    "AudioPermissionError",
+    "AudioTranscriptionError",
     "InvalidMonitorError",
     "MonitorInfo",
     "ScreenCaptureError",
     "ScreenObserver",
     "ScreenObserverStats",
+    "SpeechSegment",
+    "SpeechSegmenter",
+    "SpeechTranscriber",
+    "TranscriptResult",
+    "VadDecision",
+    "VadError",
+    "VoiceActivityDetector",
     "VoiceListener",
+    "list_input_devices",
+    "resolve_input_device",
+    "validate_transcript_result",
 ]

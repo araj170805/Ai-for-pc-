@@ -8,7 +8,7 @@ from app.core.config import AppSettings
 from app.core.orchestrator import Orchestrator
 from app.core.state import AgentLifecycleState
 from app.monitoring.metrics import MetricsCollector
-from app.perception.audio import VoiceListener
+from app.perception.audio import AudioCaptureError, VoiceListener
 from app.perception.screen import ScreenObserver, compute_mean_abs_diff_percent
 
 
@@ -61,5 +61,5 @@ async def test_perception_boundaries_support_cpu_fallback_and_defer_voice_io(
     listener = VoiceListener(settings=safe_default_settings)
     assert listener.resolve_whisper_runtime(cuda_available=False) == ("cpu", "int8")
     assert listener.resolve_whisper_runtime(cuda_available=True) == ("cuda", "float16")
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(AudioCaptureError, match="AUDIO_ENABLED=false"):
         await listener.listen_once()
