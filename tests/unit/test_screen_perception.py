@@ -270,3 +270,140 @@ def test_compute_mean_abs_diff_handles_resolution_change() -> None:
     a = np.zeros((10, 10), dtype=np.uint8)
     b = np.zeros((20, 20), dtype=np.uint8)
     assert compute_mean_abs_diff_percent(a, b) == 100.0
+
+
+@pytest.mark.unit
+async def test_malformed_and_empty_frames_raise_screen_capture_error() -> None:
+    """Verify empty or malformed frames raise ScreenCaptureError cleanly."""
+    bad_frames: list[np.ndarray] = [
+        np.zeros((0, 0, 4), dtype=np.uint8),
+        np.zeros((10, 10), dtype=np.uint8),
+    ]
+    fake_mss = _FakeMSS(frames=bad_frames)
+    settings = AppSettings(_env_file=None, screen_monitor_index=1)
+
+    async with ScreenObserver(settings=settings, mss_factory=lambda: fake_mss) as observer:
+        with pytest.raises(ScreenCaptureError, match="malformed frame"):
+            await observer.capture_once()
+        with pytest.raises(ScreenCaptureError, match="malformed frame"):
+            await observer.capture_once()
+
+
+@pytest.mark.unit
+async def test_black_white_sudden_and_localized_changes_and_resolution_switch() -> None:
+    """Verify black/white static screens, sudden jumps, tiny edits, and size shifts."""
+    black = _solid_bgra(320, 180, 0)
+    white = _solid_bgra(320, 180, 255)
+    tiny_edit = white.copy()
+    tiny_edit[0:2, 0:2, :3] = 0
+    resized = _solid_bgra(640, 360, 255)
+
+    fake_mss = _FakeMSS(
+        monitors=[
+            {"left": 0, "top": 0, "width": 320, "height": 180},
+            {"left": 0, "top": 0, "width": 320, "height": 180},
+        ],
+        frames=[black, black.copy(), white, white.copy(), tiny_edit, resized],
+    )
+    settings = AppSettings(_env_file=None, screen_monitor_index=1, screen_change_threshold=2.0)
+
+    async with ScreenObserver(settings=settings, mss_factory=lambda: fake_mss) as observer:
+        f_black1 = await observer.capture_once(publish=True)
+        f_black2 = await observer.capture_once(publish=True)
+        f_white1 = await observer.capture_once(publish=True)
+        f_white2 = await observer.capture_once(publish=True)
+        f_tiny = await observer.capture_once(publish=True)
+        f_resized = await observer.capture_once(publish=True)
+
+    assert f_black1.change_level == ChangeLevel.SIGNIFICANT
+    assert f_black2.change_level == ChangeLevel.UNCHANGED
+    assert f_white1.change_level == ChangeLevel.SIGNIFICANT
+    assert f_white1.change_score == pytest.approx(100.0)
+    assert f_white2.change_level == ChangeLevel.UNCHANGED
+    assert f_tiny.change_level == ChangeLevel.MINOR
+    assert 0.0 < f_tiny.change_score < 2.0
+    assert f_resized.change_level == ChangeLevel.SIGNIFICANT
+    assert (f_resized.width, f_resized.height) == (640, 360)
+
+
+@pytest.mark.unit
+async def test_repeated_init_close_and_run_cycles_reset_metrics_and_cleanup() -> None:
+    """Verify repeated initialize/close and run() cycles do not leak or skew metrics."""
+    created: list[_FakeMSS] = []
+
+    def _factory() -> _FakeMSS:
+        inst = _FakeMSS(
+            monitors=[
+                {"left": 0, "top": 0, "width": 160, "height": 90},
+                {"left": 0, "top": 0, "width": 160, "height": 90},
+            ]
+        )
+        created.append(inst)
+        return inst
+
+    settings = AppSettings(_env_file=None, screen_monitor_index=1, screen_capture_fps=30)
+    observer = ScreenObserver(settings=settings, mss_factory=_factory)
+
+    stats1 = await observer.run(duration_seconds=0.06)
+    stats2 = await observer.run(duration_seconds=0.06)
+
+    assert len(created) == 2
+    assert all(inst.closed for inst in created)
+    assert observer.is_initialized is False
+    assert stats1.frames_captured >= 1
+    assert stats2.frames_captured >= 1
+    # Verify per-run count matches individual run rather than inflating endlessly
+    assert stats2.frames_captured <= 5
+
+
+@pytest.mark.unit
+async def test_concurrent_producer_and_slow_consumer_preserves_monotonic_ids() -> None:
+    """Verify LatestFrameBuffer drops intermediate frames while keeping monotonic IDs."""
+    width, height = 160, 90
+    frames = [_solid_bgra(width, height, (i * 25) % 255) for i in range(1, 20)]
+    fake_mss = _FakeMSS(
+        monitors=[
+            {"left": 0, "top": 0, "width": width, "height": height},
+            {"left": 0, "top": 0, "width": width, "height": height},
+        ],
+        frames=frames,
+    )
+    settings = AppSettings(
+        _env_file=None,
+        screen_monitor_index=1,
+        screen_capture_fps=60,
+        screen_change_threshold=1.0,
+    )
+    buffer = LatestFrameBuffer()
+    observer = ScreenObserver(settings=settings, frame_buffer=buffer, mss_factory=lambda: fake_mss)
+
+    consumed_ids: list[int] = []
+
+    async def _slow_consumer() -> None:
+        while True:
+            frame = await buffer.get_latest(timeout=0.05)
+            if frame is None:
+                continue
+            consumed_ids.append(frame.frame_id)
+            await asyncio.sleep(0.04)
+
+    consumer_task = asyncio.create_task(_slow_consumer())
+    try:
+        stats = await observer.run(duration_seconds=0.14)
+    finally:
+        consumer_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer_task
+
+    assert stats.frames_published >= 2
+    assert consumed_ids == sorted(consumed_ids)
+    assert len(set(consumed_ids)) == len(consumed_ids)
+
+
+@pytest.mark.unit
+def test_zero_threshold_does_not_publish_unchanged_zero_diff_frame() -> None:
+    """Verify classify_change and should_publish_frame agree on zero-diff frames."""
+    settings = AppSettings(_env_file=None, screen_change_threshold=0.0)
+    observer = ScreenObserver(settings=settings)
+    assert observer.classify_change(0.0) == ChangeLevel.UNCHANGED
+    assert observer.should_publish_frame(0.0) is False

@@ -73,6 +73,11 @@ class TranscriptEvent:
     captured_at_monotonic: float
     confidence: float | None = None
     is_final: bool = True
+    captured_at_ns: int = 0
+    language: str | None = None
+    source: str = "voice"
+    segment_duration_ms: float = 0.0
+    transcription_latency_ms: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

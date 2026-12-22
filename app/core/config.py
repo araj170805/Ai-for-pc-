@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Annotated
 
 from dotenv import dotenv_values
-from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from app.monitoring.logger import REDACTED_PLACEHOLDER, redact_text
@@ -76,6 +76,14 @@ class WhisperComputeType(StrEnum):
     FLOAT32 = "float32"
 
 
+class VadBackend(StrEnum):
+    """Supported local Voice Activity Detection backends."""
+
+    AUTO = "auto"
+    SILERO = "silero"
+    WEBRTC = "webrtc"
+
+
 class AppSettings(BaseSettings):
     """Application settings loaded from environment variables and `.env`."""
 
@@ -120,7 +128,9 @@ class AppSettings(BaseSettings):
         validation_alias="FRAME_MAX_AGE_MS",
     )
 
-    # Voice
+    # Voice (microphone capture disabled by default; CPU fallback required)
+    audio_enabled: bool = Field(default=False, validation_alias="AUDIO_ENABLED")
+    audio_device_id: int | str | None = Field(default=None, validation_alias="AUDIO_DEVICE_ID")
     audio_sample_rate: int = Field(
         default=16000,
         ge=8000,
@@ -133,7 +143,61 @@ class AppSettings(BaseSettings):
         le=2,
         validation_alias="AUDIO_CHANNELS",
     )
-    whisper_model: str = Field(default="base", min_length=1, validation_alias="WHISPER_MODEL")
+    audio_block_duration_ms: int = Field(
+        default=32,
+        ge=10,
+        le=500,
+        validation_alias="AUDIO_BLOCK_DURATION_MS",
+    )
+    audio_queue_size: int = Field(
+        default=128,
+        ge=4,
+        le=2048,
+        validation_alias="AUDIO_QUEUE_SIZE",
+    )
+    vad_enabled: bool = Field(default=True, validation_alias="VAD_ENABLED")
+    vad_backend: VadBackend = Field(default=VadBackend.AUTO, validation_alias="VAD_BACKEND")
+    vad_threshold: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        validation_alias="VAD_THRESHOLD",
+    )
+    vad_min_speech_duration_ms: int = Field(
+        default=250,
+        ge=50,
+        le=5000,
+        validation_alias="VAD_MIN_SPEECH_DURATION_MS",
+    )
+    vad_silence_duration_ms: int = Field(
+        default=600,
+        ge=100,
+        le=10000,
+        validation_alias="VAD_SILENCE_DURATION_MS",
+    )
+    vad_max_segment_duration_ms: int = Field(
+        default=15000,
+        ge=1000,
+        le=60000,
+        validation_alias="VAD_MAX_SEGMENT_DURATION_MS",
+    )
+    vad_pre_roll_ms: int = Field(
+        default=300,
+        ge=0,
+        le=2000,
+        validation_alias="VAD_PRE_ROLL_MS",
+    )
+    vad_post_roll_ms: int = Field(
+        default=150,
+        ge=0,
+        le=2000,
+        validation_alias="VAD_POST_ROLL_MS",
+    )
+    whisper_model: str = Field(
+        default="base",
+        min_length=1,
+        validation_alias=AliasChoices("WHISPER_MODEL", "WHISPER_MODEL_SIZE"),
+    )
     whisper_device: WhisperDevice = Field(
         default=WhisperDevice.AUTO,
         validation_alias="WHISPER_DEVICE",
@@ -141,6 +205,11 @@ class AppSettings(BaseSettings):
     whisper_compute_type: WhisperComputeType = Field(
         default=WhisperComputeType.AUTO,
         validation_alias="WHISPER_COMPUTE_TYPE",
+    )
+    whisper_language: str | None = Field(default=None, validation_alias="WHISPER_LANGUAGE")
+    whisper_local_files_only: bool = Field(
+        default=False,
+        validation_alias="WHISPER_LOCAL_FILES_ONLY",
     )
 
     # AI cost controls
@@ -215,7 +284,7 @@ class AppSettings(BaseSettings):
             return value.strip().upper()
         return value
 
-    @field_validator("app_env", "whisper_device", "whisper_compute_type", mode="before")
+    @field_validator("app_env", "whisper_device", "whisper_compute_type", "vad_backend", mode="before")
     @classmethod
     def _normalize_lowercase_enums(cls, value: object) -> object:
         if isinstance(value, str):
@@ -228,6 +297,37 @@ class AppSettings(BaseSettings):
         if isinstance(value, str):
             return value.strip()
         return value
+
+    @field_validator("whisper_language", mode="before")
+    @classmethod
+    def _blank_optional_str_to_none(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip().lower()
+            return stripped or None
+        return value
+
+    @field_validator("audio_device_id", mode="before")
+    @classmethod
+    def _parse_audio_device_id(cls, value: object) -> int | str | None:
+        if value is None:
+            return None
+        if isinstance(value, int):
+            if value < 0:
+                raise ValueError("AUDIO_DEVICE_ID must be non-negative when specified as an index.")
+            return value
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return None
+            if stripped.lstrip("-").isdigit():
+                idx = int(stripped)
+                if idx < 0:
+                    raise ValueError(
+                        "AUDIO_DEVICE_ID must be non-negative when specified as an index."
+                    )
+                return idx
+            return stripped
+        raise ValueError("AUDIO_DEVICE_ID must be an integer index, device name, or empty.")
 
     @field_validator("gemini_api_key", mode="before")
     @classmethod
@@ -312,6 +412,20 @@ class AppSettings(BaseSettings):
             "whisper_model": self.whisper_model,
             "whisper_device": self.whisper_device.value,
             "whisper_compute_type": self.whisper_compute_type.value,
+            "whisper_language": self.whisper_language or "auto",
+            "whisper_local_files_only": self.whisper_local_files_only,
+            "audio_enabled": self.audio_enabled,
+            "audio_device_id": self.audio_device_id,
+            "audio_sample_rate": self.audio_sample_rate,
+            "audio_channels": self.audio_channels,
+            "audio_block_duration_ms": self.audio_block_duration_ms,
+            "audio_queue_size": self.audio_queue_size,
+            "vad_enabled": self.vad_enabled,
+            "vad_backend": self.vad_backend.value,
+            "vad_threshold": self.vad_threshold,
+            "vad_min_speech_duration_ms": self.vad_min_speech_duration_ms,
+            "vad_silence_duration_ms": self.vad_silence_duration_ms,
+            "vad_max_segment_duration_ms": self.vad_max_segment_duration_ms,
             "benchmark_enabled": self.benchmark_enabled,
         }
 

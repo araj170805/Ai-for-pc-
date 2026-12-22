@@ -154,6 +154,7 @@ class ScreenObserver:
         self._frame_counter = 0
         self._prev_gray_small: np.ndarray | None = None
         self._prev_gray_hash: str | None = None
+        self._prev_frame_size: tuple[int, int] | None = None
         self._latest_frame: ScreenFrame | None = None
 
         self._run_started_ns: int | None = None
@@ -268,10 +269,11 @@ class ScreenObserver:
         """Release MSS capture resources and shut down the dedicated capture worker."""
         if self._executor is not None:
             loop = asyncio.get_running_loop()
+            executor = self._executor
             try:
-                await loop.run_in_executor(self._executor, self._close_on_worker)
+                await asyncio.shield(loop.run_in_executor(executor, self._close_on_worker))
             finally:
-                self._executor.shutdown(wait=True, cancel_futures=True)
+                executor.shutdown(wait=True, cancel_futures=False)
                 self._executor = None
         else:
             self._close_on_worker()
@@ -291,9 +293,9 @@ class ScreenObserver:
 
     def should_publish_frame(self, change_score: float, *, is_duplicate: bool = False) -> bool:
         """Return True if local visual change warrants publishing to LatestFrameBuffer."""
-        if is_duplicate:
-            return False
-        return change_score >= self.settings.screen_change_threshold
+        return (
+            self.classify_change(change_score, is_duplicate=is_duplicate) == ChangeLevel.SIGNIFICANT
+        )
 
     def _encode_image_bytes(self, frame_bgra: np.ndarray) -> bytes:
         if not self._encode_published_frames or self._encode_format == "none":
@@ -336,14 +338,28 @@ class ScreenObserver:
         capture_latency_ms = (capture_end_ns - capture_start_ns) / 1_000_000.0
 
         process_start_ns = time.perf_counter_ns()
-        frame_bgra = np.asarray(raw_shot, dtype=np.uint8)
+        if raw_shot is None:
+            raise ScreenCaptureError("Screen grab returned None.")
+        try:
+            frame_bgra = np.asarray(raw_shot, dtype=np.uint8)
+        except Exception as exc:
+            raise ScreenCaptureError(
+                f"Screen grab returned non-convertible frame: {type(exc).__name__}: {exc}"
+            ) from exc
+
+        if frame_bgra.ndim != 3 or frame_bgra.size == 0 or frame_bgra.shape[2] not in (3, 4):
+            raise ScreenCaptureError(
+                f"Screen grab returned malformed frame shape {frame_bgra.shape}."
+            )
         height, width = int(frame_bgra.shape[0]), int(frame_bgra.shape[1])
+        if height <= 0 or width <= 0:
+            raise ScreenCaptureError(f"Screen grab returned empty dimensions {width}x{height}.")
 
         gray = convert_bgra_to_grayscale(frame_bgra)
         gray_small = downsample_grayscale(gray, max_width=self._diff_max_width)
         gray_hash = compute_frame_hash(gray_small.tobytes())
 
-        if self._prev_gray_small is None:
+        if self._prev_gray_small is None or self._prev_frame_size != (width, height):
             is_duplicate = False
             change_score = 100.0
             change_level = ChangeLevel.SIGNIFICANT
@@ -358,6 +374,7 @@ class ScreenObserver:
 
         self._prev_gray_small = gray_small
         self._prev_gray_hash = gray_hash
+        self._prev_frame_size = (width, height)
 
         should_encode = force_encode or change_level == ChangeLevel.SIGNIFICANT
         encoded_bytes = self._encode_image_bytes(frame_bgra) if should_encode else b""
@@ -436,6 +453,15 @@ class ScreenObserver:
         self._record_frame_metrics(frame, published=published, replaced=replaced)
         return frame
 
+    def _reset_run_metrics(self) -> None:
+        self._frames_captured = 0
+        self._frames_published = 0
+        self._frames_unchanged = 0
+        self._frames_minor_change = 0
+        self._frames_significant_change = 0
+        self._capture_latency_total_ms = 0.0
+        self._processing_latency_total_ms = 0.0
+
     async def run(
         self,
         *,
@@ -447,6 +473,7 @@ class ScreenObserver:
         internal_stop = stop_event if stop_event is not None else asyncio.Event()
         await self.initialize()
 
+        self._reset_run_metrics()
         self._run_started_ns = time.perf_counter_ns()
         self._run_cpu_started_ns = time.process_time_ns()
         frame_interval_ns = int(1_000_000_000 / self.settings.screen_capture_fps)

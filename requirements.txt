@@ -10,9 +10,10 @@ pillow>=11.0,<14.0
 mss>=10.0,<11.0
 opencv-python>=4.10,<6.0
 
-# Voice perception (local microphone capture + CPU/optional-GPU Whisper STT)
+# Voice perception (local microphone capture, local VAD, CPU/optional-GPU Whisper STT)
 sounddevice>=0.5,<1.0
 faster-whisper>=1.1,<2.0
+webrtcvad-wheels>=2.0.14,<3.0
 
 # Multimodal intelligence (official Google GenAI SDK)
 google-genai>=1.0,<4.0

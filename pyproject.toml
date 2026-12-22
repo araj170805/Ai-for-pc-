@@ -28,6 +28,7 @@ vision = [
 voice = [
     "sounddevice>=0.5,<1.0",
     "faster-whisper>=1.1,<2.0",
+    "webrtcvad-wheels>=2.0.14,<3.0",
 ]
 ai = [
     "google-genai>=1.0,<4.0",

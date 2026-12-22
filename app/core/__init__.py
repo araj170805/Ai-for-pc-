@@ -6,6 +6,7 @@ from app.core.config import (
     AppSettings,
     ConfigurationError,
     LogLevel,
+    VadBackend,
     load_settings,
 )
 from app.core.events import (
@@ -43,5 +44,6 @@ __all__ = [
     "SessionBudgetLimiter",
     "SharedState",
     "TranscriptEvent",
+    "VadBackend",
     "load_settings",
 ]
