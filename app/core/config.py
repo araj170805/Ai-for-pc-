@@ -64,6 +64,7 @@ class ActionType(StrEnum):
     TYPE = "type"
     PRESS_KEY = "press_key"
     SCROLL = "scroll"
+    WAIT = "wait"
 
 
 class WhisperDevice(StrEnum):
@@ -257,6 +258,18 @@ class AppSettings(BaseSettings):
         le=120.0,
         validation_alias="AI_REQUEST_TIMEOUT_SECONDS",
     )
+    ai_max_retries: int = Field(
+        default=2,
+        ge=0,
+        le=5,
+        validation_alias="AI_MAX_RETRIES",
+    )
+    ai_retry_base_delay_seconds: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=30.0,
+        validation_alias="AI_RETRY_BASE_DELAY_SECONDS",
+    )
 
     # Execution safety
     execution_enabled: bool = Field(default=False, validation_alias="EXECUTION_ENABLED")
@@ -277,6 +290,7 @@ class AppSettings(BaseSettings):
             ActionType.TYPE,
             ActionType.PRESS_KEY,
             ActionType.SCROLL,
+            ActionType.WAIT,
         ),
         validation_alias="ALLOWED_ACTIONS",
     )
@@ -410,6 +424,8 @@ class AppSettings(BaseSettings):
             "ai_max_image_dimension": self.ai_max_image_dimension,
             "ai_image_jpeg_quality": self.ai_image_jpeg_quality,
             "ai_request_timeout_seconds": self.ai_request_timeout_seconds,
+            "ai_max_retries": self.ai_max_retries,
+            "ai_retry_base_delay_seconds": self.ai_retry_base_delay_seconds,
             "execution_enabled": self.execution_enabled,
             "require_action_confirmation": self.require_action_confirmation,
             "max_command_age_ms": self.max_command_age_ms,

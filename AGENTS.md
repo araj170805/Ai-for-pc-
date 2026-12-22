@@ -21,7 +21,7 @@ SkyPilot AI is a real-time multimodal computer-use AI agent for **Windows 11** b
 - **Core & Validation**: `asyncio`, `pydantic`, `pydantic-settings`, `python-dotenv`, `numpy`, `pillow`
 - **Screen Perception (`vision` extra — active in `.venv`)**: `mss`, `opencv-python`
 - **Voice Perception (`voice` extra — active in `.venv`)**: `sounddevice`, `faster-whisper`, `webrtcvad-wheels` (CPU `int8` fallback required; CUDA optional)
-- **Multimodal AI (optional `ai` extra)**: `google-genai`
+- **Multimodal AI (`ai` extra — active in `.venv`)**: `google-genai` (`3.12.0`)
 - **Desktop Automation (optional `automation` extra)**: `pyautogui`
 - **QA & Tooling**: `pytest`, `pytest-asyncio`, `pytest-mock`, `ruff`, `git`
 
@@ -88,9 +88,11 @@ docs/              # ARCHITECTURE.md, DEVELOPMENT.md, SECURITY.md
 - `GEMINI_API_KEY` must use `SecretStr` and be registered with `SecretRedactingFilter`. Never print or log API keys, and never include credentials in exception messages.
 - `AI_ENABLED` must default to `false`.
 - Never call Gemini during application startup, during `pytest`, or on static unchanged frames.
-- Enforce `SessionBudgetLimiter`: session cap, per-minute rate limit, cooldown interval, and `(frame_hash, intent_version)` deduplication.
-- Resize and JPEG-compress images via `prepare_image_for_api` before submission.
-- Never retry `AUTH` or `QUOTA_EXCEEDED` errors repeatedly; use bounded backoff only for `TRANSIENT` / `TIMEOUT` failures.
+- Enforce `SessionBudgetLimiter` atomically **before** any Gemini SDK call: session cap, per-minute rate limit, cooldown interval, and `(frame_hash, intent_version)` + compressed payload deduplication.
+- Never initialize `google.genai.Client` when `AI_ENABLED=false`; never fall back silently to another paid model; never upload raw microphone audio to Gemini.
+- Always parse Gemini responses into `GeminiStructuredOutput` and stamp authoritative `intent_version` / `created_at_monotonic` locally into `CommandBatch`, rejecting stale results if `IntentManager.is_current()` changed mid-flight.
+- Resize and JPEG-compress images via `prepare_screen_frame_for_api` / `prepare_image_for_api` before submission (skipping redundant JPEG re-encoding when already within `AI_MAX_IMAGE_DIMENSION`).
+- Never retry `AUTH` or `QUOTA_EXCEEDED` errors repeatedly; use bounded exponential backoff with jitter (`AI_MAX_RETRIES=2`) only for `TRANSIENT` / `TIMEOUT` failures.
 - Do not hardcode unverified Gemini model names or claim API calls are free.
 
 ---

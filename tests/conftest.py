@@ -49,6 +49,8 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         "AI_MAX_IMAGE_DIMENSION",
         "AI_IMAGE_JPEG_QUALITY",
         "AI_REQUEST_TIMEOUT_SECONDS",
+        "AI_MAX_RETRIES",
+        "AI_RETRY_BASE_DELAY_SECONDS",
         "EXECUTION_ENABLED",
         "REQUIRE_ACTION_CONFIRMATION",
         "MAX_COMMAND_AGE_MS",

@@ -1,24 +1,63 @@
-"""Multimodal intelligence schemas, intent versioning, and Gemini client boundary."""
+"""Multimodal intelligence schemas, intent versioning, and Gemini client."""
 
-from app.intelligence.commands import CommandBatch, ComputerCommand
+from app.intelligence.commands import (
+    BatchStatus,
+    Command,
+    CommandBatch,
+    ComputerCommand,
+    Coordinates,
+    GeminiStructuredCommand,
+    GeminiStructuredOutput,
+    ScrollDirection,
+    validate_key_specification,
+)
 from app.intelligence.gemini import (
+    EmptyInstructionError,
+    GeminiApiError,
     GeminiClient,
+    GeminiError,
     GeminiErrorCategory,
     GeminiInferenceBlockedError,
     GeminiResponse,
+    GeminiResponseParseError,
+    MalformedScreenshotError,
+    MissingScreenshotError,
+    PreparedImage,
+    StaleIntentError,
     classify_gemini_error,
     prepare_image_for_api,
+    prepare_screen_frame_for_api,
+    reject_stale_batch,
+    should_retry_error,
 )
 from app.intelligence.intent import IntentManager
 
 __all__ = [
+    "BatchStatus",
+    "Command",
     "CommandBatch",
     "ComputerCommand",
+    "Coordinates",
+    "EmptyInstructionError",
+    "GeminiApiError",
     "GeminiClient",
+    "GeminiError",
     "GeminiErrorCategory",
     "GeminiInferenceBlockedError",
     "GeminiResponse",
+    "GeminiResponseParseError",
+    "GeminiStructuredCommand",
+    "GeminiStructuredOutput",
     "IntentManager",
+    "MalformedScreenshotError",
+    "MissingScreenshotError",
+    "PreparedImage",
+    "ScrollDirection",
+    "StaleIntentError",
     "classify_gemini_error",
     "prepare_image_for_api",
+    "prepare_screen_frame_for_api",
+    "reject_stale_batch",
+    "should_retry_error",
+    "validate_key_specification",
 ]

@@ -59,6 +59,7 @@ class Orchestrator:
         self.gemini_client = GeminiClient(
             settings=settings,
             budget_limiter=self.budget_limiter,
+            intent_manager=self.intent_manager,
             metrics=self.metrics,
             logger=self.logger,
         )

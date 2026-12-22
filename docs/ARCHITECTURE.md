@@ -4,8 +4,8 @@
 
 This document clearly distinguishes what is **IMPLEMENTED** in the current foundation versus what is **PLANNED** for upcoming milestones:
 
-- **IMPLEMENTED**: Configuration & secret validation (`app/core/config.py`), latest-frame-wins & bounded event buffers (`app/core/events.py`), shared async state / intent versioning / session budget limiter (`app/core/state.py`), orchestrator lifecycle & emergency stop (`app/core/orchestrator.py`), **Phase 1 local screen perception (`app/perception/screen.py` via `mss.MSS()` + OpenCV grayscale change detection)**, **Phase 2 local voice perception (`app/perception/audio.py` + `app/perception/vad.py` via `sounddevice`, Silero ONNX/WebRTC VAD, and lazy `faster-whisper`)**, strict command schema (`app/intelligence/commands.py`), image resize/JPEG payload compression & error classifier (`app/intelligence/gemini.py`), pre-execution safety validator (`app/execution/validator.py`), secret-redacting logger & `perf_counter`/`perf_counter_ns` metrics (`app/monitoring/`).
-- **PLANNED**: Full 4-loop integration in `Orchestrator` (`_observe_loop`, `_listen_loop`, `_infer_loop`, `_execute_loop`), live `google-genai` network request (`GeminiClient.infer_actions`), and live `PyAutoGUI` mouse/keyboard dispatch (`MouseExecutor.execute`, `KeyboardExecutor.execute`).
+- **IMPLEMENTED**: Configuration & secret validation (`app/core/config.py`), latest-frame-wins & bounded event buffers (`app/core/events.py`), shared async state / intent versioning / session budget limiter (`app/core/state.py`), orchestrator lifecycle & emergency stop (`app/core/orchestrator.py`), **Phase 1 local screen perception (`app/perception/screen.py`)**, **Phase 2 local voice perception (`app/perception/audio.py` + `app/perception/vad.py`)**, **Phase 3 budget-guarded Gemini intelligence (`app/intelligence/gemini.py` + `app/intelligence/commands.py`)**, pre-execution safety validator (`app/execution/validator.py`), secret-redacting logger & `perf_counter`/`perf_counter_ns` metrics (`app/monitoring/`).
+- **PLANNED**: Full 4-loop integration in `Orchestrator` (`_observe_loop`, `_listen_loop`, `_infer_loop`, `_execute_loop`) and live `PyAutoGUI` mouse/keyboard dispatch (`MouseExecutor.execute`, `KeyboardExecutor.execute`).
 
 ---
 
@@ -22,7 +22,7 @@ flowchart TD
     Listen -->|"IMPLEMENTED: IntentManager (intent_version++)"| Shared
 
     Shared -->|"Frame + ActiveIntent"| Infer["INFER Loop (GeminiClient)"]
-    Infer -->|"IMPLEMENTED: SessionBudgetLimiter & Resize/JPEG"| Gemini["PLANNED: Google Gemini API"]
+    Infer -->|"IMPLEMENTED: SessionBudgetLimiter & Resize/JPEG"| Gemini["IMPLEMENTED (Mock-Tested): Google Gemini API"]
     Gemini -->|"Structured CommandBatch"| Validate["IMPLEMENTED: ActionValidator"]
 
     Shared -->|"Current intent_version & screen_dimensions"| Validate
@@ -47,7 +47,7 @@ flowchart TD
 | `app/perception/audio.py` & `vad.py` | IMPLEMENTED | Explicit mic activation, `sounddevice` capture into bounded `AudioFrameBuffer`, Silero ONNX/WebRTC VAD segmentation, lazy `faster-whisper` STT (CPU `int8` + CUDA fallback), transcript validation, and `IntentManager` updates. |
 | `app/intelligence/commands.py` | IMPLEMENTED | Strict Pydantic v2 `ComputerCommand` (`extra="forbid"`) and `CommandBatch` schemas. |
 | `app/intelligence/intent.py` | IMPLEMENTED | Updates `intent_version` on new instructions and checks whether prior versions are superseded. |
-| `app/intelligence/gemini.py` | BOUNDARY + GUARDS | Preflight checks, budget/cooldown gating, Pillow resize/JPEG prep, and error classification implemented; live SDK call planned. |
+| `app/intelligence/gemini.py` | IMPLEMENTED | Lazy `google-genai` (`3.12.0`) client, `prepare_screen_frame_for_api`, atomic `SessionBudgetLimiter` reservation, duplicate suppression, bounded transient retries with jitter, mid-flight stale rejection, and `usage_metadata` extraction (verified with mocked SDK). |
 | `app/execution/validator.py` | IMPLEMENTED | Enforces execution flag, emergency stop, allowlist, intent version, command age, screen bounds, and confirmation gate. |
 | `app/execution/mouse.py` / `keyboard.py` | BOUNDARY + SAFETY | Validation gating and `emergency_release()` implemented; PyAutoGUI dispatch planned. |
 | `app/monitoring/logger.py` / `metrics.py` | IMPLEMENTED | Secret-redacting formatter/filter, JSON logging, `perf_counter` stage latency tracking, real event counters. |
@@ -173,14 +173,15 @@ Calling `Orchestrator.stop()` sets `_stop_event`, wakes waiting events, cancels 
 
 ## 8. Gemini Inference Lifecycle & Error Handling
 
-1. **Preflight (`GeminiClient.preflight_check`)**: Verifies `AI_ENABLED=true`, non-empty `GEMINI_API_KEY` and `GEMINI_MODEL`, frame freshness (`FRAME_MAX_AGE_MS`), and `SessionBudgetLimiter.can_request()`.
-2. **Atomic Acquisition (`try_acquire`)**: Reserves a session slot, checks per-minute sliding window, enforces `AI_MIN_REQUEST_INTERVAL_SECONDS`, and deduplicates `(image_hash, intent_version)`.
-3. **Payload Preparation (`prepare_image_for_api`)**: Converts image to RGB, scales longest edge down to `AI_MAX_IMAGE_DIMENSION` (`1280` default) via Lanczos resampling, and encodes JPEG at `AI_IMAGE_JPEG_QUALITY` (`65` default).
-4. **Error Classification (`classify_gemini_error`)**:
+1. **Preflight (`GeminiClient.preflight_check` & `infer_actions`)**: Verifies `AI_ENABLED=true`, non-empty `GEMINI_API_KEY`, `GEMINI_MODEL`, and `intent.instruction`, frame presence/validity/freshness (`FRAME_MAX_AGE_MS`), and `IntentManager.is_current(intent.version)`.
+2. **Payload Preparation (`prepare_screen_frame_for_api`)**: Validates frame dimensions without mutating the source `ScreenFrame`, avoids re-encoding JPEGs already within `AI_MAX_IMAGE_DIMENSION` (`1280` default), or scales via Lanczos and encodes JPEG at `AI_IMAGE_JPEG_QUALITY` (`65` default).
+3. **Atomic Budget & Deduplication (`try_acquire`)**: Suppresses duplicate `(compressed_sha256, normalized_instruction, intent_version)` uploads, then reserves a slot atomically under `SessionBudgetLimiter._lock` before lazy `genai.Client` creation.
+4. **Bounded Retry & Error Classification (`classify_gemini_error`)**:
    - `AUTH` (`401`/`403`/invalid key): **never retried**.
-   - `QUOTA_EXCEEDED` (`429`/`RESOURCE_EXHAUSTED`): **never retried** aggressively.
+   - `QUOTA_EXCEEDED` (`429`/`RESOURCE_EXHAUSTED`): **never retried**.
    - `INVALID_REQUEST` (`400`): **never retried**.
-   - `TRANSIENT` (`500`/`502`/`503`/`504`) and `TIMEOUT`: eligible for bounded exponential backoff (`should_retry_error`).
+   - `TRANSIENT` (`500`/`502`/`503`/`504`) and `TIMEOUT`: bounded exponential backoff with jitter up to `AI_MAX_RETRIES` (`2` default), re-checking budget before each retry.
+5. **Structured Validation & Stale Rejection**: Parses JSON into `GeminiStructuredOutput`, checks `IntentManager.is_current(intent.version)` post-response (marking `BatchStatus.STALE` with empty `commands` if interrupted), and stamps `CommandBatch` with authoritative `request_id`, `intent_version`, and `created_at_monotonic`.
 
 ---
 
@@ -199,11 +200,11 @@ Because Gemini API credits are strictly limited, SkyPilot AI embeds cost protect
 | 7 | Resize images before submission | `prepare_image_for_api()` downscales longest edge to `AI_MAX_IMAGE_DIMENSION`. | IMPLEMENTED |
 | 8 | JPEG compression | `prepare_image_for_api()` encodes optimized JPEG at `AI_IMAGE_JPEG_QUALITY`. | IMPLEMENTED |
 | 9 | Request deduplication | `SessionBudgetLimiter` rejects identical `(frame_hash, intent_version)` pairs (`duplicate_frame_and_intent`). | IMPLEMENTED |
-| 10 | Avoid repeated system prompts | Planned `google-genai` client will reuse cached/configured `system_instruction` rather than duplicating prompt blocks in user turns. | PLANNED |
+| 10 | Avoid repeated system prompts | `GeminiClient` passes `_SYSTEM_INSTRUCTION` once via `GenerateContentConfig.system_instruction`. | IMPLEMENTED |
 | 11 | Configurable inference cooldown | `AI_MIN_REQUEST_INTERVAL_SECONDS` enforced in `SessionBudgetLimiter`. | IMPLEMENTED |
 | 12 | Per-minute & per-session caps | `AI_MAX_CALLS_PER_MINUTE` sliding window + `AI_MAX_CALLS_PER_SESSION` hard cap. | IMPLEMENTED |
-| 13 | Request timeouts | `AI_REQUEST_TIMEOUT_SECONDS` (default `15s`) validated in `AppSettings` and reserved for SDK calls. | CONFIG IMPLEMENTED / CALL PLANNED |
-| 14 | Bounded retry & backoff | `should_retry_error()` limits retries strictly to `TRANSIENT` and `TIMEOUT` categories. | CLASSIFIER IMPLEMENTED |
+| 13 | Request timeouts | `AI_REQUEST_TIMEOUT_SECONDS` enforced in both `HttpOptions(timeout=ms)` and `asyncio.wait_for`. | IMPLEMENTED |
+| 14 | Bounded retry & backoff | `AI_MAX_RETRIES=2` + exponential backoff with jitter for `TRANSIENT` and `TIMEOUT` only. | IMPLEMENTED |
 | 15 | No retry on quota/auth errors | `AUTH` (`401`/`403`) and `QUOTA_EXCEEDED` (`429`) return `should_retry_error() == False`. | IMPLEMENTED |
 | 16 | Log real provider token usage | `MetricsCollector.record_provider_token_usage()` accepts only provider `usage_metadata`; no fake estimators exist. | IMPLEMENTED |
 | 17 | No unverified free-tier claims | Documentation and `.env.example` direct users to verify model/billing tier in Google AI Studio. | DOCUMENTED |

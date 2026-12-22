@@ -51,10 +51,29 @@
   - `per_block_latency_ms`: `avg=0.0284`, `p50=0.0214`, `p95=0.0350`, `max=0.7562`
   - `wall_elapsed_s`: `0.0062s` (`648.17x` realtime)
 
+## Gemini Preprocessing & Mocked Pipeline Benchmark (`benchmarks/gemini_benchmark.py`)
+
+`benchmarks/gemini_benchmark.py` measures local image preprocessing, prompt preparation, mocked `GeminiClient.infer_actions()`, JSON parsing, and Pydantic validation latencies using a fast mocked SDK client (**zero real API calls**). Real Gemini network latency is explicitly marked `NOT MEASURED` unless the user opts in manually with `--live-api`.
+
+### Command
+
+```powershell
+.venv\Scripts\python.exe benchmarks/gemini_benchmark.py --iterations 50
+```
+
+### Observed Measurements (2026-12-22, Windows 11, Mocked SDK, 50 Iterations, 1920x1080 PNG -> 1280x720 JPEG)
+
+- **Payload Size Reduction**: `8594` bytes PNG -> `5686` bytes JPEG (`quality=65`)
+- **Image Preprocessing (`prepare_screen_frame_for_api`)**: `avg=68.3887 ms`, `p50=68.3328 ms`, `p95=71.708 ms`, `max=73.6422 ms`
+- **Request Preparation (`_build_prompt_text`)**: `avg=0.0214 ms`, `p50=0.0200 ms`, `p95=0.0273 ms`
+- **Mocked Inference Pipeline (`infer_actions` end-to-end with mocked SDK)**: `avg=79.9661 ms`, `p50=68.3431 ms`, `p95=72.1783 ms`
+- **Response Parsing (`_parse_model_output`)**: `avg=0.0238 ms`, `p50=0.0189 ms`, `p95=0.0478 ms`
+- **Pydantic Validation (`GeminiStructuredOutput` -> `CommandBatch`)**: `avg=0.0340 ms`, `p50=0.0292 ms`, `p95=0.0484 ms`
+- **Real Gemini API Network Latency**: **NOT MEASURED** (zero live API calls executed)
+
 ## Planned Benchmarks for Future Phases
 
 1. **Local Whisper Transcription Latency (`LISTEN` Hardware STT)**: End-of-speech to final transcript latency (ms) on real voice utterances for CPU (`int8`) vs CUDA (`float16`).
-2. **API Payload Compression (`INFER`)**: Raw frame byte size vs resized/JPEG byte size via `prepare_image_for_api` and provider-reported `usage_metadata` token counts.
-3. **Validation Gate Latency (`EXECUTE`)**: `ComputerCommand` + `ActionValidator` timing under stale-version and expired-age cases.
+2. **Validation Gate Latency (`EXECUTE`)**: `ComputerCommand` + `ActionValidator` timing under stale-version and expired-age cases.
 
 > **Engineering Rule**: Never commit synthetic, extrapolated, or fabricated hardware benchmark numbers. Every hardware metric must come from an executed `--mode hardware` run.
