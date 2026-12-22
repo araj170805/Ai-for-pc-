@@ -8,6 +8,10 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from app.core.events import ScreenFrame
 
 
 class AgentLifecycleState(StrEnum):
@@ -165,6 +169,7 @@ class SharedState:
         self._intent_version: int = 0
         self._active_intent: ActiveIntent | None = None
         self._screen_dimensions: tuple[int, int] | None = None
+        self._latest_screen_frame: ScreenFrame | None = None
         self._emergency_stop_reason: str | None = None
         self.emergency_stop_event = asyncio.Event()
         self.intent_changed_event = asyncio.Event()
@@ -191,6 +196,11 @@ class SharedState:
         return self._screen_dimensions
 
     @property
+    def latest_screen_frame(self) -> ScreenFrame | None:
+        """Return the latest valid captured ScreenFrame, if available."""
+        return self._latest_screen_frame
+
+    @property
     def emergency_stop_reason(self) -> str | None:
         """Return reason recorded when emergency stop was triggered."""
         return self._emergency_stop_reason
@@ -206,6 +216,14 @@ class SharedState:
             raise ValueError("Screen dimensions must be positive integers.")
         async with self._lock:
             self._screen_dimensions = (width, height)
+
+    async def update_screen_frame(self, frame: ScreenFrame) -> None:
+        """Atomically store the latest valid screen frame and monitor dimensions."""
+        if frame.width <= 0 or frame.height <= 0:
+            raise ValueError("Screen frame dimensions must be positive integers.")
+        async with self._lock:
+            self._latest_screen_frame = frame
+            self._screen_dimensions = (frame.width, frame.height)
 
     async def update_intent(self, instruction: str, *, source: str = "voice") -> ActiveIntent:
         """Advance intent version and supersede any prior in-flight commands."""

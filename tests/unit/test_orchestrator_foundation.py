@@ -17,7 +17,7 @@ async def test_orchestrator_run_and_emergency_stop(
     safe_default_settings: AppSettings,
 ) -> None:
     """Verify four-loop orchestrator starts, shuts down, and handles emergency stop."""
-    orchestrator = Orchestrator(settings=safe_default_settings)
+    orchestrator = Orchestrator(settings=safe_default_settings, enable_screen_loop=False)
     await orchestrator.run(duration_seconds=0.05)
     assert orchestrator.state.lifecycle_state == AgentLifecycleState.STOPPED
 

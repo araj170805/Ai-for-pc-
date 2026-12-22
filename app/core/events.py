@@ -18,6 +18,21 @@ class LoopName(StrEnum):
     EXECUTE = "EXECUTE"
 
 
+class EventType(StrEnum):
+    """Cross-loop coordination events published on AsyncEventBus."""
+
+    SCREEN_FRAME_UPDATED = "screen_frame_updated"
+    SPEECH_TRANSCRIBED = "speech_transcribed"
+    USER_INSTRUCTION_UPDATED = "user_instruction_updated"
+    INFERENCE_REQUESTED = "inference_requested"
+    INFERENCE_COMPLETED = "inference_completed"
+    COMMAND_BATCH_READY = "command_batch_ready"
+    COMMAND_EXECUTION_STARTED = "command_execution_started"
+    COMMAND_EXECUTION_COMPLETED = "command_execution_completed"
+    EMERGENCY_STOP_TRIGGERED = "emergency_stop_triggered"
+    SYSTEM_SHUTDOWN = "system_shutdown"
+
+
 class ChangeLevel(StrEnum):
     """Classification of local visual difference between consecutive screen frames."""
 
@@ -219,3 +234,163 @@ class AsyncEventBus:
                 except TimeoutError:
                     return None
         return self.get_nowait()
+
+
+@dataclass(frozen=True, slots=True)
+class InferenceRequest:
+    """Coalesced inference trigger passed to the INFER loop."""
+
+    intent_version: int
+    reason: str
+    frame_id: int | None = None
+    requested_at_ns: int = field(default_factory=time.perf_counter_ns)
+
+
+class LatestInferenceQueue:
+    """Single-slot latest-wins trigger queue preventing inference flooding.
+
+    Pending screen triggers never overwrite an unstarted user instruction trigger's
+    priority; the latest intent_version and freshest frame_id are always retained.
+    """
+
+    def __init__(self) -> None:
+        self._pending: InferenceRequest | None = None
+        self._available = asyncio.Event()
+        self._replaced_requests: int = 0
+        self._total_submitted: int = 0
+
+    @property
+    def replaced_requests(self) -> int:
+        """Count of obsolete pending inference requests replaced before starting."""
+        return self._replaced_requests
+
+    @property
+    def total_submitted(self) -> int:
+        """Total number of inference triggers submitted."""
+        return self._total_submitted
+
+    def qsize(self) -> int:
+        """Current pending queue depth (0 or 1)."""
+        return 1 if self._pending is not None else 0
+
+    def put(self, request: InferenceRequest) -> bool:
+        """Store or coalesce the latest inference trigger.
+
+        Returns True if an older unstarted trigger was replaced.
+        """
+        replaced = self._pending is not None
+        if replaced:
+            self._replaced_requests += 1
+            prev = self._pending
+            assert prev is not None
+            if (
+                prev.reason == "user_instruction"
+                and request.reason != "user_instruction"
+                and request.intent_version == prev.intent_version
+            ):
+                request = InferenceRequest(
+                    intent_version=request.intent_version,
+                    reason="user_instruction",
+                    frame_id=request.frame_id if request.frame_id is not None else prev.frame_id,
+                    requested_at_ns=request.requested_at_ns,
+                )
+        self._pending = request
+        self._total_submitted += 1
+        self._available.set()
+        return replaced
+
+    def get_nowait(self) -> InferenceRequest | None:
+        """Pop the pending trigger if available, or return None."""
+        req = self._pending
+        self._pending = None
+        self._available.clear()
+        return req
+
+    async def get(self, *, timeout: float | None = None) -> InferenceRequest | None:
+        """Wait for an inference trigger up to optional timeout."""
+        if self._pending is None:
+            if timeout is None:
+                await self._available.wait()
+            else:
+                try:
+                    await asyncio.wait_for(self._available.wait(), timeout=timeout)
+                except TimeoutError:
+                    return None
+        return self.get_nowait()
+
+    def clear(self) -> None:
+        """Discard any pending trigger."""
+        self._pending = None
+        self._available.clear()
+
+    def wake(self) -> None:
+        """Wake any consumer awaiting get() during shutdown."""
+        self._available.set()
+
+
+class BoundedBatchQueue:
+    """Bounded async queue for validated CommandBatches with drop-oldest backpressure."""
+
+    def __init__(self, maxsize: int = 4) -> None:
+        if maxsize < 1:
+            raise ValueError("BoundedBatchQueue maxsize must be >= 1.")
+        self._maxsize = maxsize
+        self._buffer: deque[object] = deque()
+        self._available = asyncio.Event()
+        self._dropped_batches: int = 0
+
+    @property
+    def maxsize(self) -> int:
+        """Maximum buffered command batches."""
+        return self._maxsize
+
+    @property
+    def dropped_batches(self) -> int:
+        """Count of older unconsumed batches evicted under backpressure."""
+        return self._dropped_batches
+
+    def qsize(self) -> int:
+        """Current number of queued batches."""
+        return len(self._buffer)
+
+    def put(self, batch: object) -> bool:
+        """Enqueue a CommandBatch, evicting the oldest if at capacity."""
+        evicted = False
+        if len(self._buffer) >= self._maxsize:
+            self._buffer.popleft()
+            self._dropped_batches += 1
+            evicted = True
+        self._buffer.append(batch)
+        self._available.set()
+        return evicted
+
+    def get_nowait(self) -> object | None:
+        """Pop oldest queued batch, or return None if empty."""
+        if not self._buffer:
+            self._available.clear()
+            return None
+        item = self._buffer.popleft()
+        if not self._buffer:
+            self._available.clear()
+        return item
+
+    async def get(self, *, timeout: float | None = None) -> object | None:
+        """Wait for a queued batch up to optional timeout."""
+        if not self._buffer:
+            if timeout is None:
+                await self._available.wait()
+            else:
+                try:
+                    await asyncio.wait_for(self._available.wait(), timeout=timeout)
+                except TimeoutError:
+                    return None
+        return self.get_nowait()
+
+    def clear(self) -> None:
+        """Discard all queued batches."""
+        self._buffer.clear()
+        self._available.clear()
+
+    def wake(self) -> None:
+        """Wake any consumer awaiting get() during shutdown."""
+        self._available.set()

@@ -1,26 +1,56 @@
-"""Four-loop asynchronous coordinator for OBSERVE, LISTEN, INFER, and EXECUTE."""
+"""Four-loop concurrent orchestrator for OBSERVE, LISTEN, INFER, and EXECUTE."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import time
+from typing import Any
 
 from app.core.config import AppSettings
-from app.core.events import AsyncEventBus, LatestFrameBuffer, LoopName
-from app.core.state import AgentLifecycleState, SessionBudgetLimiter, SharedState
-from app.execution.keyboard import KeyboardExecutor
-from app.execution.mouse import MouseExecutor
-from app.execution.validator import ActionValidator
-from app.intelligence.commands import ComputerCommand
-from app.intelligence.gemini import GeminiClient
+from app.core.events import (
+    AgentEvent,
+    AsyncEventBus,
+    BoundedBatchQueue,
+    ChangeLevel,
+    EventType,
+    InferenceRequest,
+    LatestFrameBuffer,
+    LatestInferenceQueue,
+    LoopName,
+    ScreenFrame,
+    TranscriptEvent,
+)
+from app.core.state import ActiveIntent, AgentLifecycleState, SessionBudgetLimiter, SharedState
+from app.execution.controller import ConfirmationCallback, ExecutionController
+from app.execution.emergency import EmergencyStopController
+from app.intelligence.commands import BatchStatus, CommandBatch, ComputerCommand
+from app.intelligence.gemini import (
+    EmptyInstructionError,
+    GeminiApiError,
+    GeminiClient,
+    GeminiInferenceBlockedError,
+    GeminiResponse,
+    GeminiResponseParseError,
+    MalformedScreenshotError,
+    MissingScreenshotError,
+    StaleIntentError,
+)
 from app.intelligence.intent import IntentManager
+from app.monitoring.logger import redact_text
 from app.monitoring.metrics import MetricsCollector
-from app.perception.audio import VoiceListener
-from app.perception.screen import ScreenObserver
+from app.perception.audio import (
+    AudioCaptureError,
+    AudioObserver,
+    AudioTranscriptionError,
+    VoiceListener,
+)
+from app.perception.screen import ScreenCaptureError, ScreenObserver
 
 
 class Orchestrator:
-    """Manages lifecycle, backpressure, cancellation, and safety across the 4 loops."""
+    """Coordinates OBSERVE, LISTEN, INFER, and EXECUTE loops concurrently and safely."""
 
     def __init__(
         self,
@@ -28,10 +58,22 @@ class Orchestrator:
         *,
         logger: logging.Logger | None = None,
         metrics: MetricsCollector | None = None,
+        screen_observer: ScreenObserver | None = None,
+        audio_observer: AudioObserver | None = None,
+        gemini_client: GeminiClient | None = None,
+        execution_controller: ExecutionController | None = None,
+        emergency_controller: EmergencyStopController | None = None,
+        confirmation_handler: ConfirmationCallback | None = None,
+        dry_run_execution: bool = False,
+        enable_hotkey_monitor: bool = False,
+        enable_screen_loop: bool = True,
     ) -> None:
         self.settings = settings
         self.logger = logger or logging.getLogger("skypilot.orchestrator")
         self.metrics = metrics or MetricsCollector(enabled=settings.benchmark_enabled)
+        self._dry_run_execution = dry_run_execution
+        self._enable_hotkey_monitor = enable_hotkey_monitor
+        self._enable_screen_loop = enable_screen_loop
 
         self.budget_limiter = SessionBudgetLimiter(
             max_calls_per_minute=settings.ai_max_calls_per_minute,
@@ -41,36 +83,90 @@ class Orchestrator:
         self.state = SharedState(budget_limiter=self.budget_limiter)
         self.frame_buffer = LatestFrameBuffer()
         self.event_bus = AsyncEventBus(maxsize=64)
+        self.inference_queue = LatestInferenceQueue()
+        self.batch_queue = BoundedBatchQueue(maxsize=4)
+        # Kept for backward-compatible single-command injection tests.
         self.command_queue: asyncio.Queue[ComputerCommand] = asyncio.Queue(maxsize=8)
 
-        self.screen_observer = ScreenObserver(
+        self.intent_manager = IntentManager(state=self.state)
+        self.screen_observer = screen_observer or ScreenObserver(
             settings=settings,
             metrics=self.metrics,
             frame_buffer=self.frame_buffer,
         )
-        self.intent_manager = IntentManager(state=self.state)
-        self.voice_listener = VoiceListener(
-            settings=settings,
-            metrics=self.metrics,
-            intent_manager=self.intent_manager,
-            event_bus=self.event_bus,
-        )
-        self.audio_observer = self.voice_listener.observer
-        self.gemini_client = GeminiClient(
+
+        if audio_observer is not None:
+            self.audio_observer = audio_observer
+            self.voice_listener = VoiceListener(
+                settings=settings,
+                metrics=self.metrics,
+                intent_manager=self.intent_manager,
+                event_bus=self.event_bus,
+            )
+            self.voice_listener.observer = audio_observer
+        else:
+            self.voice_listener = VoiceListener(
+                settings=settings,
+                metrics=self.metrics,
+                intent_manager=self.intent_manager,
+                event_bus=self.event_bus,
+            )
+            self.audio_observer = self.voice_listener.observer
+
+        self.gemini_client = gemini_client or GeminiClient(
             settings=settings,
             budget_limiter=self.budget_limiter,
             intent_manager=self.intent_manager,
             metrics=self.metrics,
             logger=self.logger,
         )
-        self.action_validator = ActionValidator(settings=settings)
-        self.mouse_executor = MouseExecutor(settings=settings, validator=self.action_validator)
-        self.keyboard_executor = KeyboardExecutor(
-            settings=settings, validator=self.action_validator
+
+        self.execution_controller = execution_controller or ExecutionController(
+            settings=settings,
+            intent_manager=self.intent_manager,
+            metrics=self.metrics,
+            logger=self.logger,
+            confirmation_handler=confirmation_handler,
+            emergency_controller=emergency_controller,
         )
+        self.action_validator = self.execution_controller.validator
+        self.mouse_executor = self.execution_controller.mouse_executor
+        self.keyboard_executor = self.execution_controller.keyboard_executor
+        self.emergency_controller = self.execution_controller.emergency_controller
+        if self.emergency_controller._shared_state is None:
+            self.emergency_controller._shared_state = self.state
 
         self._stop_event = asyncio.Event()
+        self._stop_lock = asyncio.Lock()
         self._tasks: dict[LoopName, asyncio.Task[None]] = {}
+        self._inflight_infer_task: asyncio.Task[GeminiResponse] | None = None
+        self._awaiting_first_frame_version: int | None = None
+        self._execution_in_flight = False
+        self._execution_uncertain_in_flight = False
+        self._shutdown_reason: str | None = None
+
+    @property
+    def is_running(self) -> bool:
+        """Return True while the orchestrator has active supervised loop tasks."""
+        return (
+            self.state.lifecycle_state == AgentLifecycleState.RUNNING
+            and any(not task.done() for task in self._tasks.values())
+        )
+
+    @property
+    def execution_uncertain_in_flight(self) -> bool:
+        """Return True if EXECUTE was cancelled while a worker-thread call was active."""
+        return self._execution_uncertain_in_flight
+
+    def _publish_event(self, loop: LoopName, event_type: EventType, payload: object) -> None:
+        evicted = self.event_bus.publish(
+            AgentEvent(loop=loop, event_type=event_type.value, payload=payload)
+        )
+        if evicted:
+            self.metrics.increment("event_bus_dropped")
+
+    def _sanitize(self, text: str) -> str:
+        return redact_text(text, secrets=self.settings.secret_values())
 
     async def start_dry_run(self) -> None:
         """Verify initialization boundaries and shutdown cleanly without AI or desktop IO."""
@@ -82,97 +178,522 @@ class Orchestrator:
         )
         await self.state.set_lifecycle_state(AgentLifecycleState.STOPPED)
 
-    async def run(self, *, duration_seconds: float | None = None) -> None:
-        """Launch all four concurrent loops until stopped or duration expires."""
-        self._stop_event.clear()
-        await self.state.set_lifecycle_state(AgentLifecycleState.RUNNING)
+    def request_shutdown(self, reason: str = "shutdown_requested") -> None:
+        """Request non-blocking shutdown and wake all loops immediately."""
+        self._shutdown_reason = reason.strip() or "shutdown_requested"
+        self._stop_event.set()
+        self.state.intent_changed_event.set()
+        self.inference_queue.wake()
+        self.batch_queue.wake()
 
-        self._tasks = {
-            LoopName.OBSERVE: asyncio.create_task(self._observe_loop(), name="loop-observe"),
-            LoopName.LISTEN: asyncio.create_task(self._listen_loop(), name="loop-listen"),
-            LoopName.INFER: asyncio.create_task(self._infer_loop(), name="loop-infer"),
-            LoopName.EXECUTE: asyncio.create_task(self._execute_loop(), name="loop-execute"),
-        }
+    async def start(self) -> None:
+        """Start all four concurrent loops and transition lifecycle state to RUNNING."""
+        if self.is_running:
+            raise RuntimeError("Orchestrator is already running.")
+        if self.emergency_controller.is_stopped or self.state.emergency_stop_event.is_set():
+            raise RuntimeError("Cannot start Orchestrator while emergency stop is active.")
+
+        self._stop_event.clear()
+        self._shutdown_reason = None
+        self._execution_uncertain_in_flight = False
+        await self.state.set_lifecycle_state(AgentLifecycleState.STARTING)
+
+        try:
+            if self._enable_hotkey_monitor:
+                self.emergency_controller.start_hotkey_monitor()
+
+            self._tasks = {
+                LoopName.OBSERVE: asyncio.create_task(self._observe_loop(), name="loop-observe"),
+                LoopName.LISTEN: asyncio.create_task(self._listen_loop(), name="loop-listen"),
+                LoopName.INFER: asyncio.create_task(self._infer_loop(), name="loop-infer"),
+                LoopName.EXECUTE: asyncio.create_task(self._execute_loop(), name="loop-execute"),
+            }
+            for task in self._tasks.values():
+                self.emergency_controller.register_task(task)
+            await self.state.set_lifecycle_state(AgentLifecycleState.RUNNING)
+        except Exception:
+            await self.state.set_lifecycle_state(AgentLifecycleState.ERROR)
+            await self.stop()
+            raise
+
+    async def run(self, *, duration_seconds: float | None = None) -> None:
+        """Start and supervise all four loops until stopped, duration expires, or fatal error."""
+        await self.start()
+        tasks = list(self._tasks.values())
 
         try:
             if duration_seconds is not None:
-                await asyncio.sleep(duration_seconds)
-                await self.stop()
+                stop_task = asyncio.create_task(self._stop_event.wait(), name="orchestrator-stop")
+                all_watched = [*tasks, stop_task]
+                done, pending = await asyncio.wait(
+                    all_watched,
+                    timeout=duration_seconds,
+                    return_when=asyncio.FIRST_EXCEPTION,
+                )
+                stop_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await stop_task
+                for task in done:
+                    if task is not stop_task and not task.cancelled():
+                        exc = task.exception()
+                        if exc is not None:
+                            await self.state.set_lifecycle_state(AgentLifecycleState.ERROR)
+                            raise exc
+                del pending
             else:
-                await asyncio.gather(*self._tasks.values())
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+                for task in done:
+                    if not task.cancelled():
+                        exc = task.exception()
+                        if exc is not None:
+                            await self.state.set_lifecycle_state(AgentLifecycleState.ERROR)
+                            raise exc
         except asyncio.CancelledError:
-            await self.stop()
             raise
         finally:
+            await self.stop()
+
+    async def stop(self) -> None:
+        """Gracefully cancel loops, await task completion, and release all subsystem resources."""
+        async with self._stop_lock:
+            if (
+                self.state.lifecycle_state
+                in (AgentLifecycleState.STOPPED, AgentLifecycleState.EMERGENCY_STOPPED)
+                and not self._tasks
+            ):
+                return
+
+            shutdown_start_ns = time.perf_counter_ns()
+            if self.state.lifecycle_state not in (
+                AgentLifecycleState.EMERGENCY_STOPPED,
+                AgentLifecycleState.ERROR,
+            ):
+                await self.state.set_lifecycle_state(AgentLifecycleState.STOPPING)
+
+            self.request_shutdown(self._shutdown_reason or "orchestrator_stop")
+
+            if self._inflight_infer_task is not None and not self._inflight_infer_task.done():
+                self._inflight_infer_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._inflight_infer_task
+            self._inflight_infer_task = None
+
+            tasks = list(self._tasks.values())
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self._tasks.clear()
+
+            # Release subsystem resources safely even after task cancellation.
+            await asyncio.shield(self._close_subsystems())
+
+            self.frame_buffer.clear()
+            self.inference_queue.clear()
+            self.batch_queue.clear()
+
+            shutdown_ms = (time.perf_counter_ns() - shutdown_start_ns) / 1_000_000.0
+            self.metrics.record_latency_ms("orchestrator_shutdown", shutdown_ms)
+            self._publish_event(
+                LoopName.EXECUTE,
+                EventType.SYSTEM_SHUTDOWN,
+                {"reason": self._shutdown_reason or "orchestrator_stop", "shutdown_ms": shutdown_ms},
+            )
+
             if self.state.lifecycle_state not in (
                 AgentLifecycleState.EMERGENCY_STOPPED,
                 AgentLifecycleState.ERROR,
             ):
                 await self.state.set_lifecycle_state(AgentLifecycleState.STOPPED)
 
-    async def stop(self) -> None:
-        """Request graceful cancellation of all four concurrent loops."""
-        if self.state.lifecycle_state != AgentLifecycleState.EMERGENCY_STOPPED:
-            await self.state.set_lifecycle_state(AgentLifecycleState.STOPPING)
-        self._stop_event.set()
-        self.state.intent_changed_event.set()
-
-        tasks = list(self._tasks.values())
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._tasks.clear()
-
-        if self.state.lifecycle_state != AgentLifecycleState.EMERGENCY_STOPPED:
-            await self.state.set_lifecycle_state(AgentLifecycleState.STOPPED)
+    async def _close_subsystems(self) -> None:
+        with contextlib.suppress(Exception):
+            await self.screen_observer.close()
+        with contextlib.suppress(Exception):
+            await self.audio_observer.close()
+        with contextlib.suppress(Exception):
+            await self.gemini_client.close()
+        with contextlib.suppress(Exception):
+            self.execution_controller.close()
 
     async def emergency_stop(self, reason: str = "operator_requested") -> None:
-        """Immediately latch emergency stop, release inputs, and cancel all loops."""
+        """Immediately latch emergency stop, release inputs, and halt all four loops."""
         await self.state.trigger_emergency_stop(reason)
+        self.emergency_controller.trigger_sync(reason)
         self.mouse_executor.emergency_release()
         self.keyboard_executor.emergency_release()
-        self.frame_buffer.clear()
-        await self.audio_observer.close()
+        self._publish_event(
+            LoopName.EXECUTE,
+            EventType.EMERGENCY_STOP_TRIGGERED,
+            {"reason": reason},
+        )
+        self.request_shutdown(f"emergency_stop:{reason}")
         await self.stop()
 
+    async def submit_instruction(
+        self,
+        instruction: str,
+        *,
+        source: str = "text",
+    ) -> ActiveIntent:
+        """Submit a user instruction into IntentManager and wake INFER immediately."""
+        intent = await self.intent_manager.submit_instruction(instruction, source=source)
+        self.metrics.increment("audio_transcription_events")
+        await self._on_new_intent_version(intent.version, source=source)
+        return intent
+
+    async def _on_new_intent_version(self, intent_version: int, *, source: str) -> None:
+        self._publish_event(
+            LoopName.LISTEN,
+            EventType.USER_INSTRUCTION_UPDATED,
+            {"intent_version": intent_version, "source": source},
+        )
+
+        # Invalidate any older pending inference or command batches immediately.
+        if self._inflight_infer_task is not None and not self._inflight_infer_task.done():
+            self._inflight_infer_task.cancel()
+
+        self._prune_stale_batches(current_version=intent_version)
+        frame = self.state.latest_screen_frame
+        self.inference_queue.put(
+            InferenceRequest(
+                intent_version=intent_version,
+                reason="user_instruction",
+                frame_id=frame.frame_id if frame is not None else None,
+            )
+        )
+        self.metrics.record_latency_ms("inference_queue_depth", float(self.inference_queue.qsize()))
+
+    def _prune_stale_batches(self, *, current_version: int) -> None:
+        kept: list[CommandBatch] = []
+        while True:
+            item = self.batch_queue.get_nowait()
+            if item is None:
+                break
+            if isinstance(item, CommandBatch) and item.intent_version == current_version:
+                kept.append(item)
+            else:
+                self.metrics.increment("stale_batches_pruned")
+        for batch in kept:
+            self.batch_queue.put(batch)
+
+    async def _handle_observed_frame(self, frame: ScreenFrame) -> None:
+        if self._stop_event.is_set() or self.state.emergency_stop_event.is_set():
+            return
+
+        if frame.change_level == ChangeLevel.SIGNIFICANT or self.state.latest_screen_frame is None:
+            await self.state.update_screen_frame(frame)
+            self._publish_event(
+                LoopName.OBSERVE,
+                EventType.SCREEN_FRAME_UPDATED,
+                {
+                    "frame_id": frame.frame_id,
+                    "width": frame.width,
+                    "height": frame.height,
+                    "change_score": frame.change_score,
+                },
+            )
+
+            active_intent = self.state.active_intent
+            if active_intent is not None:
+                reason = (
+                    "user_instruction"
+                    if self._awaiting_first_frame_version == active_intent.version
+                    else "screen_updated"
+                )
+                self._awaiting_first_frame_version = None
+                replaced = self.inference_queue.put(
+                    InferenceRequest(
+                        intent_version=active_intent.version,
+                        reason=reason,
+                        frame_id=frame.frame_id,
+                    )
+                )
+                if replaced:
+                    self.metrics.increment("inference_requests_replaced")
+                self.metrics.record_latency_ms(
+                    "inference_queue_depth", float(self.inference_queue.qsize())
+                )
+
+    async def _handle_transcript(self, event: TranscriptEvent) -> None:
+        if self._stop_event.is_set() or self.state.emergency_stop_event.is_set():
+            return
+
+        self.metrics.increment("audio_transcription_events")
+        self._publish_event(
+            LoopName.LISTEN,
+            EventType.SPEECH_TRANSCRIBED,
+            {
+                "intent_version": event.intent_version,
+                "language": event.language,
+                "segment_duration_ms": event.segment_duration_ms,
+                "transcription_latency_ms": event.transcription_latency_ms,
+            },
+        )
+        await self._on_new_intent_version(event.intent_version, source=event.source)
+
     async def _observe_loop(self) -> None:
-        # TODO(milestone-perception): Integrate ScreenObserver.capture_loop() using MSS + OpenCV.
+        if not self._enable_screen_loop:
+            await self._stop_event.wait()
+            return
+
+        backoff_s = 0.25
         while not self._stop_event.is_set() and not self.state.emergency_stop_event.is_set():
-            await asyncio.sleep(0.05)
+            try:
+                await self.screen_observer.run(
+                    stop_event=self._stop_event,
+                    on_frame=self._handle_observed_frame,
+                )
+                break
+            except asyncio.CancelledError:
+                raise
+            except ScreenCaptureError as exc:
+                self.metrics.increment("loop_failures")
+                self.metrics.increment("observe_loop_restarts")
+                self.logger.warning(
+                    "Recoverable screen capture error (%s); restarting observer.",
+                    self._sanitize(str(exc)),
+                )
+                with contextlib.suppress(Exception):
+                    await self.screen_observer.close()
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=backoff_s)
+                    break
+                except TimeoutError:
+                    continue
 
     async def _listen_loop(self) -> None:
-        # TODO(milestone-voice): Integrate VoiceListener using sounddevice + faster-whisper.
+        if not self.settings.audio_enabled and not self.audio_observer._allow_activation:
+            self.logger.info("LISTEN loop idle: microphone disabled (AUDIO_ENABLED=false).")
+            await self._stop_event.wait()
+            return
+
         while not self._stop_event.is_set() and not self.state.emergency_stop_event.is_set():
-            await asyncio.sleep(0.05)
+            try:
+                await self.audio_observer.run(
+                    stop_event=self._stop_event,
+                    on_transcript=self._handle_transcript,
+                )
+                break
+            except asyncio.CancelledError:
+                raise
+            except (AudioCaptureError, AudioTranscriptionError) as exc:
+                self.metrics.increment("loop_failures")
+                self.logger.warning(
+                    "LISTEN loop stopped after audio error (%s); other loops remain active.",
+                    self._sanitize(str(exc)),
+                )
+                await self._stop_event.wait()
+                break
 
     async def _infer_loop(self) -> None:
-        # TODO(milestone-intelligence): Wake on frame/intent events, check AI_ENABLED & budget,
-        # invoke GeminiClient, and enqueue validated commands with current intent_version.
         while not self._stop_event.is_set() and not self.state.emergency_stop_event.is_set():
-            try:
-                await asyncio.wait_for(self.state.intent_changed_event.wait(), timeout=0.1)
-                self.state.intent_changed_event.clear()
-            except TimeoutError:
+            request = await self.inference_queue.get()
+            if self._stop_event.is_set() or self.state.emergency_stop_event.is_set():
+                break
+            if request is None:
                 continue
+
+            if not self.settings.ai_enabled:
+                self.metrics.increment("ai_requests_blocked_disabled")
+                continue
+
+            intent = self.state.active_intent
+            if intent is None or not intent.instruction.strip():
+                continue
+
+            frame = self.state.latest_screen_frame
+            if frame is None:
+                self._awaiting_first_frame_version = intent.version
+                continue
+
+            if frame.is_expired(self.settings.frame_max_age_ms):
+                self.metrics.increment("ai_requests_blocked_stale_frame")
+                continue
+
+            self._publish_event(
+                LoopName.INFER,
+                EventType.INFERENCE_REQUESTED,
+                {
+                    "intent_version": intent.version,
+                    "frame_id": frame.frame_id,
+                    "reason": request.reason,
+                },
+            )
+
+            self._inflight_infer_task = asyncio.create_task(
+                self.gemini_client.infer_actions(
+                    frame=frame,
+                    intent=intent,
+                    context={"source": intent.source, "frame_id": frame.frame_id},
+                ),
+                name=f"infer-v{intent.version}",
+            )
+            try:
+                resp = await self._inflight_infer_task
+            except asyncio.CancelledError:
+                if self._stop_event.is_set() or self.state.emergency_stop_event.is_set():
+                    raise
+                self.metrics.increment("stale_inference_count")
+                continue
+            except (
+                GeminiInferenceBlockedError,
+                GeminiApiError,
+                GeminiResponseParseError,
+                StaleIntentError,
+                MissingScreenshotError,
+                MalformedScreenshotError,
+                EmptyInstructionError,
+            ) as exc:
+                self.metrics.increment("loop_failures")
+                self.logger.warning("INFER error handled safely: %s", self._sanitize(str(exc)))
+                continue
+            finally:
+                self._inflight_infer_task = None
+
+            if (
+                resp.is_stale
+                or resp.batch.status == BatchStatus.STALE
+                or not await self.intent_manager.is_current(resp.batch.intent_version)
+            ):
+                self.metrics.increment("stale_inference_count")
+                continue
+
+            self._publish_event(
+                LoopName.INFER,
+                EventType.INFERENCE_COMPLETED,
+                {
+                    "request_id": resp.request_id,
+                    "intent_version": resp.batch.intent_version,
+                    "status": resp.batch.status.value,
+                    "command_count": len(resp.batch.commands),
+                },
+            )
+
+            if resp.batch.status == BatchStatus.READY and resp.batch.commands:
+                evicted = self.batch_queue.put(resp.batch)
+                if evicted:
+                    self.metrics.increment("command_batches_dropped")
+                self.metrics.record_latency_ms(
+                    "command_queue_depth", float(self.batch_queue.qsize())
+                )
+                self._publish_event(
+                    LoopName.INFER,
+                    EventType.COMMAND_BATCH_READY,
+                    {
+                        "request_id": resp.request_id,
+                        "intent_version": resp.batch.intent_version,
+                        "command_count": len(resp.batch.commands),
+                    },
+                )
+
+    async def _next_batch_or_legacy_command(self) -> CommandBatch | None:
+        if not self.command_queue.empty():
+            cmd = self.command_queue.get_nowait()
+            self.command_queue.task_done()
+            return CommandBatch(
+                intent_version=cmd.intent_version,
+                commands=[cmd],
+                explanation=cmd.reasoning_summary,
+            )
+
+        batch_task = asyncio.create_task(self.batch_queue.get(), name="wait-batch-queue")
+        cmd_task = asyncio.create_task(self.command_queue.get(), name="wait-legacy-queue")
+        done, pending = await asyncio.wait(
+            {batch_task, cmd_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for p in pending:
+            p.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+        if batch_task in done:
+            item = batch_task.result()
+            return item if isinstance(item, CommandBatch) else None
+
+        cmd = cmd_task.result()
+        self.command_queue.task_done()
+        return CommandBatch(
+            intent_version=cmd.intent_version,
+            commands=[cmd],
+            explanation=cmd.reasoning_summary,
+        )
 
     async def _execute_loop(self) -> None:
-        # TODO(milestone-execution): Consume commands, validate age/version/bounds/allowlist,
-        # require confirmation when enabled, and dispatch to mouse/keyboard executors.
         while not self._stop_event.is_set() and not self.state.emergency_stop_event.is_set():
-            try:
-                command = await asyncio.wait_for(self.command_queue.get(), timeout=0.1)
-            except TimeoutError:
+            batch = await self._next_batch_or_legacy_command()
+            if self._stop_event.is_set() or self.state.emergency_stop_event.is_set():
+                break
+            if batch is None:
                 continue
 
-            validation = self.action_validator.validate(
-                command=command,
-                current_intent_version=self.state.intent_version,
-                screen_dimensions=self.state.screen_dimensions,
-                emergency_stopped=self.state.emergency_stop_event.is_set(),
+            if self.emergency_controller.is_stopped or self._execution_uncertain_in_flight:
+                self.metrics.increment("actions_rejected", len(batch.commands))
+                continue
+
+            if not await self.intent_manager.is_current(batch.intent_version):
+                self.metrics.increment("actions_rejected", len(batch.commands))
+                self.metrics.increment("stale_batches_rejected")
+                continue
+
+            self._publish_event(
+                LoopName.EXECUTE,
+                EventType.COMMAND_EXECUTION_STARTED,
+                {
+                    "request_id": batch.request_id,
+                    "intent_version": batch.intent_version,
+                    "command_count": len(batch.commands),
+                },
             )
-            if not validation.is_valid:
-                self.metrics.increment("commands_rejected")
-                self.logger.warning("Rejected command: %s", validation.rejection_reason)
-            self.command_queue.task_done()
+
+            self._execution_in_flight = True
+            try:
+                report = await self.execution_controller.execute_batch(
+                    batch,
+                    current_intent_version=self.state.intent_version,
+                    screen_dimensions=self.state.screen_dimensions,
+                    dry_run=self._dry_run_execution,
+                )
+            except asyncio.CancelledError:
+                self._execution_uncertain_in_flight = True
+                self.mouse_executor.emergency_release()
+                self.keyboard_executor.emergency_release()
+                self.logger.warning(
+                    "EXECUTE cancelled while worker operation may still be in flight; "
+                    "input release triggered and further dispatch blocked."
+                )
+                raise
+            finally:
+                self._execution_in_flight = False
+
+            self._publish_event(
+                LoopName.EXECUTE,
+                EventType.COMMAND_EXECUTION_COMPLETED,
+                {
+                    "request_id": report.request_id,
+                    "intent_version": report.intent_version,
+                    "executed": report.executed_count,
+                    "dry_run": report.dry_run_count,
+                    "rejected": report.rejected_count,
+                    "failed": report.failed_count,
+                    "stale": report.stale_count,
+                    "cancelled": report.cancelled_count,
+                },
+            )
+
+    def snapshot_metrics(self) -> dict[str, Any]:
+        """Return observed metrics snapshot merged with current queue depths."""
+        snap = self.metrics.snapshot()
+        snap["queues"] = {
+            "inference_queue_depth": self.inference_queue.qsize(),
+            "inference_requests_replaced": self.inference_queue.replaced_requests,
+            "batch_queue_depth": self.batch_queue.qsize(),
+            "batch_queue_dropped": self.batch_queue.dropped_batches,
+            "event_bus_depth": self.event_bus.qsize(),
+            "event_bus_dropped": self.event_bus.dropped_events,
+            "frame_buffer_dropped": self.frame_buffer.dropped_frames,
+        }
+        snap["lifecycle_state"] = self.state.lifecycle_state.value
+        snap["intent_version"] = self.state.intent_version
+        return snap
