@@ -56,6 +56,7 @@ addopts = "-v --strict-markers"
 markers = [
     "unit: Fast hardware-independent unit tests",
     "integration: Integration tests verifying component wiring",
+    "hardware: Opt-in manual hardware smoke tests (requires SKYPILOT_RUN_HARDWARE_TESTS=1)",
 ]
 
 [tool.ruff]

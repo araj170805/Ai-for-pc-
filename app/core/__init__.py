@@ -11,6 +11,7 @@ from app.core.config import (
 from app.core.events import (
     AgentEvent,
     AsyncEventBus,
+    ChangeLevel,
     LatestFrameBuffer,
     LoopName,
     ScreenFrame,
@@ -32,6 +33,7 @@ __all__ = [
     "AppEnv",
     "AppSettings",
     "AsyncEventBus",
+    "ChangeLevel",
     "ConfigurationError",
     "LatestFrameBuffer",
     "LogLevel",

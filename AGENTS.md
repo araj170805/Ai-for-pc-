@@ -19,7 +19,7 @@ SkyPilot AI is a real-time multimodal computer-use AI agent for **Windows 11** b
 
 - **Language / Runtime**: Python 3.12 (`.venv` via `uv`, compatible with Python `>=3.11,<3.14`)
 - **Core & Validation**: `asyncio`, `pydantic`, `pydantic-settings`, `python-dotenv`, `numpy`, `pillow`
-- **Screen Perception (optional `vision` extra)**: `mss`, `opencv-python`
+- **Screen Perception (`vision` extra — active in `.venv`)**: `mss`, `opencv-python`
 - **Voice Perception (optional `voice` extra)**: `sounddevice`, `faster-whisper` (CPU fallback required; CUDA optional)
 - **Multimodal AI (optional `ai` extra)**: `google-genai`
 - **Desktop Automation (optional `automation` extra)**: `pyautogui`
@@ -56,6 +56,8 @@ docs/              # ARCHITECTURE.md, DEVELOPMENT.md, SECURITY.md
 3. **Intent Versioning & Stale Rejection**: Every new voice command increments `SharedState.intent_version`. `ActionValidator` must reject commands with outdated `intent_version` or expired `created_at_monotonic` age.
 4. **No Arbitrary Sleep Coordination**: Use `asyncio.Event`, `asyncio.wait_for`, and task cancellation rather than blind `time.sleep` or polling loops.
 5. **CPU Fallback Required**: Optional NVIDIA GPU acceleration must never prevent CPU execution.
+6. **Windows MSS GDI Thread Affinity**: `ScreenObserver` must run `mss.MSS()` initialization, `grab()`, and `close()` on a single dedicated worker thread (`max_workers=1`) so Windows GDI handles never cross threads, and must release resources in `finally:` on cancellation.
+7. **Three-Tier Change Filtering**: `app/perception/screen.py` must classify frames as `UNCHANGED`, `MINOR`, or `SIGNIFICANT` on downsampled grayscale arrays and skip full-frame encoding on unchanged/minor frames.
 
 ---
 
@@ -112,6 +114,8 @@ docs/              # ARCHITECTURE.md, DEVELOPMENT.md, SECURITY.md
 
 - **No Fake Implementations**: Do not pretend stubbed or `NotImplementedError` boundaries are working live features. Clearly label `IMPLEMENTED` vs `PLANNED`.
 - **No Fake Benchmarks or Token Counts**: Never invent token numbers, cost savings, or latency benchmarks. Only report actual `time.perf_counter()` measurements and provider-returned `usage_metadata`.
-- **No Real Hardware/API Side Effects in Tests**: Automated tests must mock screen capture, microphone audio, Gemini network calls, and PyAutoGUI desktop actions.
+- **No Real Hardware/API Side Effects in Automated Tests**: Unit and default integration tests must mock `mss_factory`, microphone audio, Gemini network calls, and PyAutoGUI desktop actions. Hardware smoke tests must carry `@pytest.mark.hardware` and remain skipped unless `SKYPILOT_RUN_HARDWARE_TESTS=1`.
+- **No Unrequested Screenshot Writes**: Never save screenshots to disk automatically during `ScreenObserver` operation or tests unless explicitly requested.
+- **No Display Setting Mutations**: Never alter Windows display resolution or DPI scaling settings programmatically.
 - **Git Hygiene**: Verify `git status` and `.gitignore` before committing; never commit `.env`, `.venv/`, or local model weights.
 - **Documentation Sync**: Keep `README.md`, `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, and `docs/SECURITY.md` aligned with actual implemented code and commands.

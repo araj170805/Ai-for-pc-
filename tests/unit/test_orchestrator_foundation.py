@@ -45,18 +45,18 @@ def test_metrics_collector_records_real_latency_and_tokens() -> None:
 
 
 @pytest.mark.unit
-async def test_perception_boundaries_support_cpu_fallback_and_defer_live_io(
+async def test_perception_boundaries_support_cpu_fallback_and_defer_voice_io(
     safe_default_settings: AppSettings,
 ) -> None:
-    """Verify local diff helpers and explicit NotImplementedError boundaries."""
+    """Verify local diff helpers, ScreenObserver diff math, and deferred VoiceListener."""
     prev = np.zeros((10, 10), dtype=np.uint8)
     curr = np.full((10, 10), 255, dtype=np.uint8)
     assert compute_mean_abs_diff_percent(prev, prev) == 0.0
     assert compute_mean_abs_diff_percent(prev, curr) == 100.0
 
     observer = ScreenObserver(settings=safe_default_settings)
-    with pytest.raises(NotImplementedError):
-        await observer.capture_once()
+    assert observer.should_publish_frame(5.0) is True
+    assert observer.should_publish_frame(0.5) is False
 
     listener = VoiceListener(settings=safe_default_settings)
     assert listener.resolve_whisper_runtime(cuda_available=False) == ("cpu", "int8")

@@ -4,8 +4,8 @@
 
 This document clearly distinguishes what is **IMPLEMENTED** in the current foundation versus what is **PLANNED** for upcoming milestones:
 
-- **IMPLEMENTED**: Configuration & secret validation (`app/core/config.py`), latest-frame-wins & bounded event buffers (`app/core/events.py`), shared async state / intent versioning / session budget limiter (`app/core/state.py`), orchestrator lifecycle & emergency stop (`app/core/orchestrator.py`), strict command schema (`app/intelligence/commands.py`), image resize/JPEG payload compression & error classifier (`app/intelligence/gemini.py`), pre-execution safety validator (`app/execution/validator.py`), secret-redacting logger & `perf_counter` metrics (`app/monitoring/`).
-- **PLANNED**: Live `MSS` + `OpenCV` capture loop (`ScreenObserver.capture_once`), live `sounddevice` + `faster-whisper` audio loop (`VoiceListener.listen_once`), live `google-genai` network request (`GeminiClient.infer_actions`), and live `PyAutoGUI` mouse/keyboard dispatch (`MouseExecutor.execute`, `KeyboardExecutor.execute`).
+- **IMPLEMENTED**: Configuration & secret validation (`app/core/config.py`), latest-frame-wins & bounded event buffers (`app/core/events.py`), shared async state / intent versioning / session budget limiter (`app/core/state.py`), orchestrator lifecycle & emergency stop (`app/core/orchestrator.py`), **Phase 1 local screen perception (`app/perception/screen.py` via `mss.MSS()` + OpenCV grayscale change detection)**, strict command schema (`app/intelligence/commands.py`), image resize/JPEG payload compression & error classifier (`app/intelligence/gemini.py`), pre-execution safety validator (`app/execution/validator.py`), secret-redacting logger & `perf_counter`/`perf_counter_ns` metrics (`app/monitoring/`).
+- **PLANNED**: Orchestrator `_observe_loop` wiring, live `sounddevice` + `faster-whisper` audio loop (`VoiceListener.listen_once`), live `google-genai` network request (`GeminiClient.infer_actions`), and live `PyAutoGUI` mouse/keyboard dispatch (`MouseExecutor.execute`, `KeyboardExecutor.execute`).
 
 ---
 
@@ -15,7 +15,7 @@ SkyPilot AI separates perception, speech recognition, multimodal reasoning, and 
 
 ```mermaid
 flowchart TD
-    Screen["Windows 11 Desktop Screen"] -->|"PLANNED: MSS Capture"| Observe["OBSERVE Loop (ScreenObserver)"]
+    Screen["Windows 11 Desktop Screen"] -->|"IMPLEMENTED: MSS Capture"| Observe["OBSERVE Loop (ScreenObserver)"]
     Mic["Microphone Audio"] -->|"PLANNED: sounddevice + faster-whisper"| Listen["LISTEN Loop (VoiceListener)"]
 
     Observe -->|"IMPLEMENTED: LatestFrameBuffer (cap=1)"| Shared["SharedState & Buffers"]
@@ -43,7 +43,7 @@ flowchart TD
 | `app/core/events.py` | IMPLEMENTED | Defines `ScreenFrame`, `TranscriptEvent`, `LatestFrameBuffer` (latest-frame-wins), and bounded `AsyncEventBus`. |
 | `app/core/state.py` | IMPLEMENTED | Holds `SharedState` (`asyncio.Lock`), monotonic `intent_version`, `emergency_stop_event`, and `SessionBudgetLimiter`. |
 | `app/core/orchestrator.py` | IMPLEMENTED (skeleton) | Starts/stops the 4 async tasks, wires components, and executes `emergency_stop()`. |
-| `app/perception/screen.py` | BOUNDARY + HELPERS | Frame hash + grayscale absdiff math implemented; live MSS capture loop planned. |
+| `app/perception/screen.py` | IMPLEMENTED | Captures Windows monitors via dedicated `mss.MSS()` worker, computes OpenCV grayscale diff & 3-tier change levels, publishes to `LatestFrameBuffer`. |
 | `app/perception/audio.py` | BOUNDARY + HELPERS | Whisper CPU/CUDA runtime resolver implemented; live `sounddevice` + `faster-whisper` loop planned. |
 | `app/intelligence/commands.py` | IMPLEMENTED | Strict Pydantic v2 `ComputerCommand` (`extra="forbid"`) and `CommandBatch` schemas. |
 | `app/intelligence/intent.py` | IMPLEMENTED | Updates `intent_version` on new instructions and checks whether prior versions are superseded. |
@@ -134,6 +134,22 @@ flowchart TD
 
 ## 7. Buffering, Backpressure, Versioning & Cancellation
 
+### Screen Observation Architecture & Frame Lifecycle (Phase 1 — IMPLEMENTED)
+
+`ScreenObserver` (`app/perception/screen.py`) implements local, non-blocking desktop observation tailored for Windows 11:
+
+1. **Thread-Affine Capture Worker**: On Windows, `mss` stores GDI device contexts in thread-local storage. `ScreenObserver` creates a single dedicated `ThreadPoolExecutor(max_workers=1)` so `mss.MSS()`, `grab()`, and `close()` always execute on the exact same OS thread without blocking the `asyncio` event loop.
+2. **Frame Lifecycle**:
+   - `capture_once()` grabs BGRA pixels on the worker thread and timestamps completion with `time.perf_counter_ns()`.
+   - `convert_bgra_to_grayscale()` (`cv2.cvtColor`) and `downsample_grayscale()` (`cv2.INTER_AREA`, max width `320px`) reduce comparison cost and suppress minor rendering jitter.
+   - SHA-256 hashing of the downsampled grayscale buffer detects exact duplicates (`ChangeLevel.UNCHANGED`, `is_duplicate=True`) immediately, skipping full-frame encoding.
+   - Otherwise, `compute_mean_abs_diff_percent()` (`cv2.absdiff`) classifies `ChangeLevel.MINOR` (`0 < score < SCREEN_CHANGE_THRESHOLD`) or `ChangeLevel.SIGNIFICANT` (`score >= SCREEN_CHANGE_THRESHOLD`).
+   - Only `SIGNIFICANT` frames are JPEG-encoded in memory (`cv2.imencode`) and pushed into `LatestFrameBuffer`.
+3. **Threshold & Limitations**:
+   - `SCREEN_CHANGE_THRESHOLD` (default `2.0%`) measures global mean absolute pixel intensity change across the downsampled frame.
+   - **Trade-off**: It cleanly suppresses blinking cursors and idle clocks without wasting API calls, but tiny localized UI edits (e.g., typing a single character in a quiet corner) can fall below `2.0%` (`MINOR`), while high-motion scrolling easily exceeds it.
+   - **Windows DPI Note**: `mss` captures physical monitor pixels; future `EXECUTE` coordinate mapping must account for Windows display scaling (e.g., 125% / 150%).
+
 ### Latest-Frame-Wins Buffering (`LatestFrameBuffer`)
 Real-time screen capture produces frames faster than multimodal inference can consume them. Queuing frames in a FIFO list causes multi-second visual lag ("acting on the past"). `LatestFrameBuffer` holds **at most one `ScreenFrame`**. Calling `put(frame)` replaces any unread frame and increments `dropped_frames`, guaranteeing `INFER` always sees the freshest desktop state.
 
@@ -177,7 +193,7 @@ Because Gemini API credits are strictly limited, SkyPilot AI embeds cost protect
 | 1 | `AI_ENABLED` defaults to `false` | `AppSettings.ai_enabled = False`; `GeminiClient` raises `GeminiInferenceBlockedError` when disabled. | IMPLEMENTED |
 | 2 | Zero API calls at startup | `main.py` and `Orchestrator.start_dry_run()` never invoke `GeminiClient.infer_actions`. | IMPLEMENTED |
 | 3 | Do not send every screenshot | `OBSERVE` filters frames locally before `INFER` wakes. | DESIGNED / BOUNDARY |
-| 4 | Local OpenCV change detection | `compute_mean_abs_diff_percent` + `SCREEN_CHANGE_THRESHOLD` gate frame publishing. | HELPER IMPLEMENTED / LOOP PLANNED |
+| 4 | Local OpenCV change detection | `ScreenObserver` + `cv2.absdiff` + `SCREEN_CHANGE_THRESHOLD` filter static/minor frames locally. | IMPLEMENTED |
 | 5 | Local speech recognition | `VoiceListener` targets local `faster-whisper` with CPU fallback rather than cloud STT. | BOUNDARY / PLANNED |
 | 6 | Send frames only on new decision | `INFER` only runs when active intent + new visual change or post-action verification requires it. | PLANNED |
 | 7 | Resize images before submission | `prepare_image_for_api()` downscales longest edge to `AI_MAX_IMAGE_DIMENSION`. | IMPLEMENTED |

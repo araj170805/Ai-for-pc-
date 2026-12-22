@@ -4,7 +4,7 @@
 
 SkyPilot AI is an asynchronous, safety-first Python engineering foundation for a desktop AI agent that observes the Windows 11 screen, listens to live voice instructions locally, reasons over desktop state with Google Gemini, and dispatches strictly validated mouse and keyboard actions.
 
-> **Current Milestone**: Project Foundation, Safety Architecture, API Budget Guards, Documentation, and Automated QA Suite. Live screen capture, Whisper transcription, Gemini API calls, and PyAutoGUI desktop control are intentionally deferred behind clean typed boundaries (`TODO` markers) so zero API credits or unintended desktop actions occur during setup.
+> **Current Milestone**: **Phase 1 — Local Screen Perception Engine (`IMPLEMENTED`)** on top of the validated project foundation. Live Windows desktop capture (`MSS`) and OpenCV local change detection are working locally with zero Gemini API calls, microphone access, or mouse/keyboard execution. Voice transcription, Gemini inference, PyAutoGUI automation, and full 4-loop orchestration remain `PLANNED`.
 
 ---
 
@@ -29,20 +29,23 @@ SkyPilot AI establishes a four-loop concurrent architecture (`OBSERVE`, `LISTEN`
 
 ## Core Features
 
-### Implemented in Current Foundation
+### Implemented in Phase 1 (Screen Perception Engine + Foundation)
+- **Local Screen Perception (`app/perception/screen.py`)**: `ScreenObserver` with Windows monitor selection, dedicated single-thread `mss.MSS()` GDI worker, `time.perf_counter_ns()` timestamps/latencies, monotonic `frame_id`, OpenCV BGRA->grayscale conversion, downsampled `absdiff` change detection (`UNCHANGED`, `MINOR`, `SIGNIFICANT`), duplicate-frame skipping, conditional JPEG encoding, and `LatestFrameBuffer` publishing.
+- **Live Local Observation Demo (`main.py --observe-demo`)**: Captures real Windows desktop frames until `Ctrl+C`, reporting frame ID, resolution, FPS, change classification, capture/processing latency, and buffer replacement count without touching Gemini or desktop input.
+- **Screen Benchmark (`benchmarks/screen_benchmark.py`)**: Reproducible `time.perf_counter_ns()` benchmark supporting separated `--mode mock` and `--mode hardware` runs.
 - **Validated Configuration (`app/core/config.py`)**: Pydantic v2 `BaseSettings` loading `.env` with bounds checking, `SecretStr` API key protection, credential requirement checks when `AI_ENABLED=true`, and `safe_summary()` redaction.
-- **Four-Loop Coordinator (`app/core/orchestrator.py`)**: Lifecycle management, graceful cancellation, and `emergency_stop()` with input release hooks.
+- **Four-Loop Coordinator Skeleton (`app/core/orchestrator.py`)**: Lifecycle management, graceful cancellation, and `emergency_stop()` with input release hooks.
 - **Latest-Frame-Wins & Bounded Event Bus (`app/core/events.py`)**: Single-slot `LatestFrameBuffer` and bounded drop-oldest `AsyncEventBus`.
 - **Intent Versioning & Budget Guard (`app/core/state.py`)**: Thread/async-safe `SessionBudgetLimiter` enforcing session caps, per-minute sliding windows, cooldown intervals, and `(frame_hash, intent_version)` deduplication.
 - **Strict Action Schema & Safety Validator (`app/intelligence/commands.py`, `app/execution/validator.py`)**: Closed `ActionType` allowlist (`click`, `double_click`, `type`, `press_key`, `scroll`), coordinate bounds, age expiration, stale-version rejection, and confirmation gates.
 - **API Payload Optimization & Error Classifier (`app/intelligence/gemini.py`)**: Pillow aspect-preserving resize + JPEG compression and retry classification (never retrying `401`/`403` auth or `429` quota errors).
-- **Secret-Redacting Monitoring (`app/monitoring/`)**: `SecretRedactingFilter` log scrubbing, optional JSON logging, and `time.perf_counter()` stage metrics without fabricated token counts.
+- **Secret-Redacting Monitoring (`app/monitoring/`)**: `SecretRedactingFilter` log scrubbing, optional JSON logging, and `time.perf_counter()` / `time.perf_counter_ns()` stage metrics without fabricated token counts.
 
 ### Planned for Upcoming Milestones
-- Live monitor capture and local OpenCV change detection (`OBSERVE`).
 - Live microphone VAD + local `faster-whisper` transcription with CPU fallback (`LISTEN`).
 - Live `google-genai` multimodal reasoning + `usage_metadata` capture (`INFER`).
 - Live `PyAutoGUI` mouse/keyboard dispatch with `FAILSAFE=True` (`EXECUTE`).
+- Full four-loop integration inside `Orchestrator`.
 
 ---
 
@@ -60,7 +63,7 @@ SkyPilot AI establishes a four-loop concurrent architecture (`OBSERVE`, `LISTEN`
 | Layer | Technologies | Status |
 | :--- | :--- | :--- |
 | **Core Runtime** | Python 3.12 (`>=3.11,<3.14`), `asyncio`, `pydantic`, `pydantic-settings`, `python-dotenv` | Active in `.venv` |
-| **Screen Perception** | `mss`, `opencv-python`, `numpy`, `pillow` | `numpy` & `pillow` active; `vision` extra defined |
+| **Screen Perception** | `mss`, `opencv-python`, `numpy`, `pillow` | Active in `.venv` (`vision` extra installed) |
 | **Voice Perception** | `sounddevice`, `faster-whisper` (CPU fallback + optional CUDA) | `voice` extra defined |
 | **Multimodal AI** | `google-genai` (Gemini API) | `ai` extra defined |
 | **Desktop Automation** | `pyautogui` | `automation` extra defined |
@@ -72,7 +75,7 @@ SkyPilot AI establishes a four-loop concurrent architecture (`OBSERVE`, `LISTEN`
 
 ```mermaid
 flowchart TD
-    Screen["Windows 11 Display"] -->|"PLANNED: MSS + OpenCV Diff"| Observe["OBSERVE Loop"]
+    Screen["Windows 11 Display"] -->|"IMPLEMENTED: MSS + OpenCV Diff"| Observe["OBSERVE Loop (ScreenObserver)"]
     Mic["Microphone"] -->|"PLANNED: sounddevice + faster-whisper"| Listen["LISTEN Loop"]
     Observe -->|"LatestFrameBuffer (size 1)"| State["SharedState & SessionBudgetLimiter"]
     Listen -->|"intent_version++"| State
@@ -181,10 +184,10 @@ uv venv --python 3.12 .venv
 
 ### Dependency Installation
 
-Install the lightweight foundation & QA dependencies (no large ML models or CUDA binaries):
+Install the foundation, QA, and Phase 1 vision dependencies (`mss` + `opencv-python`, no large ML models or CUDA binaries):
 
 ```powershell
-uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
+uv pip install --python .venv\Scripts\python.exe -e ".[vision,dev]"
 ```
 
 When ready to implement and run live capture, voice, Gemini, and desktop automation:
@@ -221,15 +224,37 @@ When ready to implement and run live capture, voice, Gemini, and desktop automat
 # Run foundation dry-run startup (AI and execution disabled by default)
 .venv\Scripts\python.exe main.py
 
+# Run live local screen observation demo until Ctrl+C (no Gemini, no automation)
+.venv\Scripts\python.exe main.py --observe-demo
+
+# Run bounded 2-second screen observation demo on primary monitor
+.venv\Scripts\python.exe main.py --observe-demo --duration 2 --monitor 1
+
 # Emit structured JSON logs
 .venv\Scripts\python.exe main.py --json-logs
+```
+
+Example `--observe-demo` output observed on Windows 11 (`1920x1080`, monitor 1):
+
+```text
+Starting SkyPilot AI local screen observation demo (monitor=1, target_fps=10, threshold=2.0%). Press Ctrl+C to stop.
+[frame=0001] 1920x1080 mon=1 | fps= 7.88 | CHANGED  (significant, 100.00%) | cap= 25.79ms proc= 16.62ms | replaced=0
+[frame=0002] 1920x1080 mon=1 | fps= 9.22 | FILTERED (unchanged  ,   0.00%) | cap= 24.52ms proc=  2.51ms | replaced=0
+[frame=0003] 1920x1080 mon=1 | fps= 9.29 | FILTERED (unchanged  ,   0.00%) | cap= 22.43ms proc=  2.53ms | replaced=0
+[frame=0004] 1920x1080 mon=1 | fps= 9.55 | FILTERED (unchanged  ,   0.00%) | cap= 24.68ms proc=  2.26ms | replaced=0
+
+Observation summary: captured=4, published=1, unchanged=3, minor=0, significant=1, replaced=0, effective_fps=9.94, avg_cap=24.35ms, avg_proc=5.98ms
 ```
 
 ### Testing & Linting Commands
 
 ```powershell
-# Run full unit + integration test suite (mocked hardware/API, zero API cost)
+# Run automated unit + integration test suite (mocked hardware/API, zero API cost)
 .venv\Scripts\python.exe -m pytest
+
+# Run opt-in real Windows display hardware smoke test
+$env:SKYPILOT_RUN_HARDWARE_TESTS="1"
+.venv\Scripts\python.exe -m pytest -m hardware -s
 
 # Run Ruff lint and formatting checks
 .venv\Scripts\python.exe -m ruff check .
@@ -238,7 +263,15 @@ When ready to implement and run live capture, voice, Gemini, and desktop automat
 
 ### Benchmark Commands
 
-Live benchmarks are not yet runnable until the perception and inference milestones are implemented. See [benchmarks/README.md](benchmarks/README.md) for the planned `time.perf_counter()` measurement protocol.
+```powershell
+# Synthetic in-memory OpenCV + buffer pipeline benchmark (no display dependency)
+.venv\Scripts\python.exe benchmarks/screen_benchmark.py --mode mock --iterations 60
+
+# Real Windows MSS desktop capture benchmark
+.venv\Scripts\python.exe benchmarks/screen_benchmark.py --mode hardware --iterations 60
+```
+
+See [benchmarks/README.md](benchmarks/README.md) for measurement methodology and recorded results.
 
 ---
 
@@ -254,16 +287,16 @@ Live benchmarks are not yet runnable until the perception and inference mileston
 
 ## Current Implementation Status, Limitations & Roadmap
 
-- **Current Status**: Foundation architecture, validated configuration, buffers, budget limiter, command schema, safety validator, monitoring, docs, and unit/integration test suite are implemented. Live hardware capture, Whisper STT, Gemini HTTP inference, and PyAutoGUI dispatch are `PLANNED` (`NotImplementedError` boundaries).
+- **Current Status**: Phase 1 (`ScreenObserver` local MSS capture + OpenCV change detection + `LatestFrameBuffer` + CLI demo + reproducible benchmarks) and the core foundation/safety architecture are `IMPLEMENTED` and `TESTED`. Live voice STT (`LISTEN`), Gemini inference (`INFER`), PyAutoGUI dispatch (`EXECUTE`), and full 4-loop orchestration remain `PLANNED`.
 - **Known Limitations**:
-  - Live `OBSERVE`, `LISTEN`, `INFER`, and `EXECUTE` loops currently run as lifecycle boundaries without hardware/network IO.
-  - Windows multi-monitor DPI scaling calibration is deferred to the perception/execution milestones.
+  - `ScreenObserver` operates standalone (`main.py --observe-demo`); wiring it into `Orchestrator._observe_loop()` is deferred until the remaining loops are ready.
+  - Mean absolute pixel difference (`SCREEN_CHANGE_THRESHOLD`) can classify small localized UI edits (e.g., a 1-character text change or small icon toggle) as `minor` if total screen area changed is small, while full-screen scrolling triggers `significant`.
+  - `mss` captures physical pixels; Windows per-monitor DPI scaling (e.g., 125%/150%) will need coordinate normalization when `EXECUTE` is implemented.
 - **Future Improvements**:
-  1. Implement `MSS` + `OpenCV` change-gated screen capture (`OBSERVE`).
-  2. Implement `sounddevice` + `faster-whisper` local voice pipeline (`LISTEN`).
-  3. Implement `google-genai` structured output client with real `usage_metadata` logging (`INFER`).
-  4. Implement `PyAutoGUI` execution with confirmation UI/hotkey and emergency-stop global hotkey (`EXECUTE`).
-  5. Add real reproducible latency & payload benchmarks in `benchmarks/`.
+  1. Implement `sounddevice` + `faster-whisper` local voice pipeline (`LISTEN`).
+  2. Implement `google-genai` structured output client with real `usage_metadata` logging (`INFER`).
+  3. Implement `PyAutoGUI` execution with confirmation UI/hotkey, DPI calibration, and emergency-stop global hotkey (`EXECUTE`).
+  4. Wire all four loops together inside `Orchestrator`.
 
 ---
 

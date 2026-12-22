@@ -18,6 +18,14 @@ class LoopName(StrEnum):
     EXECUTE = "EXECUTE"
 
 
+class ChangeLevel(StrEnum):
+    """Classification of local visual difference between consecutive screen frames."""
+
+    UNCHANGED = "unchanged"
+    MINOR = "minor"
+    SIGNIFICANT = "significant"
+
+
 @dataclass(frozen=True, slots=True)
 class ScreenFrame:
     """Immutable metadata and encoded bytes for a captured desktop frame."""
@@ -30,15 +38,30 @@ class ScreenFrame:
     change_score: float
     image_hash: str
     image_bytes: bytes = b""
+    captured_at_ns: int = 0
+    capture_latency_ms: float = 0.0
+    processing_latency_ms: float = 0.0
+    change_level: ChangeLevel = ChangeLevel.SIGNIFICANT
+    is_duplicate: bool = False
 
-    def age_ms(self, now: float | None = None) -> float:
+    def age_ms(self, now: float | None = None, *, now_ns: int | None = None) -> float:
         """Return frame age in milliseconds relative to monotonic clock."""
+        if now_ns is not None and self.captured_at_ns > 0:
+            return max(0.0, (now_ns - self.captured_at_ns) / 1_000_000.0)
+        if now is None and self.captured_at_ns > 0:
+            return max(0.0, (time.perf_counter_ns() - self.captured_at_ns) / 1_000_000.0)
         current = time.perf_counter() if now is None else now
         return max(0.0, (current - self.captured_at_monotonic) * 1000.0)
 
-    def is_expired(self, max_age_ms: int, now: float | None = None) -> bool:
+    def is_expired(
+        self,
+        max_age_ms: int,
+        now: float | None = None,
+        *,
+        now_ns: int | None = None,
+    ) -> bool:
         """Return True when the frame exceeds the allowed maximum age."""
-        return self.age_ms(now=now) > max_age_ms
+        return self.age_ms(now=now, now_ns=now_ns) > max_age_ms
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +111,10 @@ class LatestFrameBuffer:
     def has_pending(self) -> bool:
         """Return True if an unread frame is currently available."""
         return self._latest is not None
+
+    def peek_nowait(self) -> ScreenFrame | None:
+        """Return the latest unread frame without removing it, or None if empty."""
+        return self._latest
 
     def put(self, frame: ScreenFrame) -> bool:
         """Store the newest frame, replacing any unread frame.
