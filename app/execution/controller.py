@@ -11,7 +11,11 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from app.core.config import ActionType, AppSettings
-from app.execution.coordinates import CoordinateMapper, MonitorGeometry
+from app.execution.coordinates import (
+    CoordinateMapper,
+    MonitorGeometry,
+    MonitorTopologySnapshot,
+)
 from app.execution.emergency import EmergencyStopController
 from app.execution.keyboard import KeyboardExecutor
 from app.execution.mouse import (
@@ -111,6 +115,9 @@ class ExecutionController:
         confirmed: bool = False,
         dry_run: bool = False,
         command_id: str | None = None,
+        topology: MonitorTopologySnapshot | None = None,
+        previous_topology: MonitorTopologySnapshot | None = None,
+        allow_mixed_dpi: bool = False,
     ) -> ExecutionResult:
         """Validate, authorize, and dispatch one command sequentially."""
         cmd_id = command_id or uuid.uuid4().hex[:12]
@@ -165,6 +172,9 @@ class ExecutionController:
                 confirmed=effective_confirmed,
                 dry_run=dry_run,
                 monitor_geometry=monitor_geometry,
+                topology=topology,
+                previous_topology=previous_topology,
+                allow_mixed_dpi=allow_mixed_dpi,
             )
             val_ms = (time.perf_counter_ns() - val_start_ns) / 1_000_000.0
             if self.metrics:
@@ -228,6 +238,9 @@ class ExecutionController:
                         confirmed=effective_confirmed,
                         dry_run=False,
                         monitor_geometry=monitor_geometry,
+                        topology=topology,
+                        previous_topology=previous_topology,
+                        allow_mixed_dpi=allow_mixed_dpi,
                     )
                 elif command.action in KeyboardExecutor.SUPPORTED_ACTIONS:
                     await self.keyboard_executor.execute(
@@ -322,6 +335,9 @@ class ExecutionController:
         monitor_geometry: MonitorGeometry | None = None,
         confirmed: bool = False,
         dry_run: bool = False,
+        topology: MonitorTopologySnapshot | None = None,
+        previous_topology: MonitorTopologySnapshot | None = None,
+        allow_mixed_dpi: bool = False,
     ) -> BatchExecutionReport:
         """Execute all commands in a CommandBatch sequentially, stopping on failure/stop."""
         if batch.status == BatchStatus.STALE or (
@@ -370,6 +386,9 @@ class ExecutionController:
                 confirmed=confirmed,
                 dry_run=dry_run,
                 command_id=f"{batch.request_id[:8]}-{idx}",
+                topology=topology,
+                previous_topology=previous_topology,
+                allow_mixed_dpi=allow_mixed_dpi,
             )
             results.append(res)
             if res.status in (

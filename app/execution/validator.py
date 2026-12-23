@@ -11,6 +11,7 @@ from app.execution.coordinates import (
     CoordinateMappingError,
     MappedCoordinates,
     MonitorGeometry,
+    MonitorTopologySnapshot,
 )
 from app.intelligence.commands import ComputerCommand, validate_key_specification
 
@@ -48,6 +49,9 @@ class ActionValidator:
         confirmed: bool = False,
         dry_run: bool = False,
         monitor_geometry: MonitorGeometry | None = None,
+        topology: MonitorTopologySnapshot | None = None,
+        previous_topology: MonitorTopologySnapshot | None = None,
+        allow_mixed_dpi: bool = False,
     ) -> ValidationResult:
         """Run all safety checks before dispatching a command to Windows desktop."""
         if emergency_stopped:
@@ -81,6 +85,9 @@ class ActionValidator:
                     y=command.y,
                     screen_dimensions=screen_dimensions,
                     monitor_geometry=monitor_geometry,
+                    topology=topology,
+                    previous_topology=previous_topology,
+                    allow_mixed_dpi=allow_mixed_dpi,
                 )
             except CoordinateMappingError as exc:
                 return ValidationResult(is_valid=False, rejection_reason=exc.reason)

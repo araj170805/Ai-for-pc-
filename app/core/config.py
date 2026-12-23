@@ -313,6 +313,22 @@ class AppSettings(BaseSettings):
         validation_alias="ALLOWED_ACTIONS",
     )
 
+    # Privacy protection
+    privacy_gate_enabled: bool = Field(default=True, validation_alias="PRIVACY_GATE_ENABLED")
+    privacy_fail_closed: bool = Field(default=True, validation_alias="PRIVACY_FAIL_CLOSED")
+    privacy_blocked_processes: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(),
+        validation_alias="PRIVACY_BLOCKED_PROCESSES",
+    )
+    privacy_blocked_apps: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(),
+        validation_alias="PRIVACY_BLOCKED_APPS",
+    )
+    privacy_blocked_title_patterns: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(),
+        validation_alias="PRIVACY_BLOCKED_TITLE_PATTERNS",
+    )
+
     # Benchmarking
     benchmark_enabled: bool = Field(default=True, validation_alias="BENCHMARK_ENABLED")
 
@@ -376,6 +392,22 @@ class AppSettings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator(
+        "privacy_blocked_processes",
+        "privacy_blocked_apps",
+        "privacy_blocked_title_patterns",
+        mode="before",
+    )
+    @classmethod
+    def _parse_csv_tuple(cls, value: object) -> tuple[str, ...]:
+        if value is None:
+            return ()
+        if isinstance(value, str):
+            return tuple(item.strip() for item in value.split(",") if item.strip())
+        if isinstance(value, (list, tuple, set)):
+            return tuple(str(item).strip() for item in value if str(item).strip())
+        raise ValueError("Privacy list setting must be a comma-separated string or sequence.")
 
     @field_validator("allowed_actions", mode="before")
     @classmethod
@@ -450,6 +482,11 @@ class AppSettings(BaseSettings):
             "execution_pause_seconds": self.execution_pause_seconds,
             "execution_max_type_length": self.execution_max_type_length,
             "execution_emergency_hotkey": self.execution_emergency_hotkey,
+            "privacy_gate_enabled": self.privacy_gate_enabled,
+            "privacy_fail_closed": self.privacy_fail_closed,
+            "privacy_blocked_processes_count": len(self.privacy_blocked_processes),
+            "privacy_blocked_apps_count": len(self.privacy_blocked_apps),
+            "privacy_blocked_title_patterns_count": len(self.privacy_blocked_title_patterns),
             "allowed_actions": [action.value for action in self.allowed_actions],
             "screen_monitor_index": self.screen_monitor_index,
             "screen_capture_fps": self.screen_capture_fps,

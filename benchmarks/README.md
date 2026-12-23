@@ -106,9 +106,11 @@
 - **Shutdown & Cancellation Latency**: `0.5068 ms`
 - **Real Hardware Pipeline Latency**: **NOT MEASURED** (mocked capture/STT/Gemini/PyAutoGUI)
 
-## Planned Benchmarks for Future Phases
+## Phase 6 End-to-End Hardware & Live Latency Status
 
-1. **Local Whisper Transcription Latency (`LISTEN` Hardware STT)**: End-of-speech to final transcript latency (ms) on real voice utterances for CPU (`int8`) vs CUDA (`float16`).
-2. **Full Hardware 4-Loop End-to-End Latency**: Real capture + local STT + live Gemini + confirmation/dispatch under explicit operator opt-in.
+- **Live Microphone STT Latency**: **NOT MEASURED** (requires manual opt-in via [docs/LIVE_DEMO_GUIDE.md](../docs/LIVE_DEMO_GUIDE.md) Test B).
+- **Live Gemini API Network Latency**: **NOT MEASURED** (requires manual opt-in via [docs/LIVE_DEMO_GUIDE.md](../docs/LIVE_DEMO_GUIDE.md) Test C).
+- **Live End-to-End Confirmed Notepad Workflow Latency**: **NOT MEASURED** (requires manual opt-in via [docs/LIVE_DEMO_GUIDE.md](../docs/LIVE_DEMO_GUIDE.md) Test D).
+- All automated offline stage latencies (`screen_benchmark.py --mode hardware` & `--mode mock`, `audio_benchmark.py`, `gemini_benchmark.py`, `execution_benchmark.py`, `orchestrator_benchmark.py`) remain real `time.perf_counter_ns()` measurements recorded directly on this machine.
 
-> **Engineering Rule**: Never commit synthetic, extrapolated, or fabricated hardware benchmark numbers. Every hardware metric must come from an executed `--mode hardware` run.
+> **Engineering Rule**: Never commit synthetic, extrapolated, or fabricated hardware benchmark numbers. Every hardware metric must come from an executed `--mode hardware` or operator-confirmed run.

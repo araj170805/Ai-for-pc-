@@ -4,8 +4,8 @@
 
 This document clearly distinguishes what is **IMPLEMENTED** in the current foundation versus what is **PLANNED** for upcoming milestones:
 
-- **IMPLEMENTED**: Configuration & secret validation (`app/core/config.py`), latest-frame-wins & bounded event/inference/batch buffers (`app/core/events.py`), shared async state / intent versioning / session budget limiter (`app/core/state.py`), **Phase 5 full four-loop concurrent `Orchestrator` (`app/core/orchestrator.py`)**, **Phase 1 local screen perception (`app/perception/screen.py`)**, **Phase 2 local voice perception (`app/perception/audio.py` + `app/perception/vad.py`)**, **Phase 3 budget-guarded Gemini intelligence (`app/intelligence/gemini.py` + `app/intelligence/commands.py`)**, **Phase 4 safe desktop execution (`app/execution/controller.py`, `coordinates.py`, `validator.py`, `mouse.py`, `keyboard.py`, `emergency.py`, `results.py`)**, secret-redacting logger & `perf_counter`/`perf_counter_ns` metrics (`app/monitoring/`).
-- **PLANNED**: Live interactive full-agent confirmation UI, per-monitor live DPI query (`GetDpiForMonitor`), and sensitive-window capture suppression.
+- **IMPLEMENTED**: Configuration & secret validation (`app/core/config.py`), latest-frame-wins & bounded event/inference/batch buffers (`app/core/events.py`), shared async state / intent versioning / session budget limiter (`app/core/state.py`), **Phase 5 full four-loop concurrent `Orchestrator` (`app/core/orchestrator.py`)**, **Phase 1 local screen perception (`app/perception/screen.py`)**, **Phase 6 sensitive-window & UAC fail-closed `PrivacyGate` (`app/perception/privacy.py`)**, **Phase 2 local voice perception (`app/perception/audio.py` + `app/perception/vad.py`)**, **Phase 3 budget-guarded Gemini intelligence (`app/intelligence/gemini.py` + `app/intelligence/commands.py`)**, **Phase 4 & 6 safe desktop execution & Win32 multi-monitor DPI discovery (`app/execution/controller.py`, `coordinates.py`, `validator.py`, `mouse.py`, `keyboard.py`, `emergency.py`, `results.py`)**, **Phase 6 unified `--interactive` CLI & post-execution visual outcome check (`main.py`)**, secret-redacting logger & `perf_counter`/`perf_counter_ns` metrics (`app/monitoring/`).
+- **LIVE OPERATOR VALIDATION PENDING**: Interactive end-to-end execution with live Gemini + live Windows desktop + live microphone simultaneously requires explicit human opt-in following [LIVE_DEMO_GUIDE.md](LIVE_DEMO_GUIDE.md) (never executed unattended or during automated `pytest`).
 
 ---
 
@@ -44,11 +44,12 @@ flowchart TD
 | `app/core/state.py` | IMPLEMENTED | Holds `SharedState` (`asyncio.Lock`), `latest_screen_frame`, monotonic `intent_version`, `emergency_stop_event`, and `SessionBudgetLimiter`. |
 | `app/core/orchestrator.py` | IMPLEMENTED | Supervises all 4 concurrent loops (`OBSERVE`, `LISTEN`, `INFER`, `EXECUTE`), lifecycle (`start`, `stop`, `run`, `request_shutdown`), error isolation, stale pruning, and `emergency_stop()`. |
 | `app/perception/screen.py` | IMPLEMENTED | Captures Windows monitors via dedicated `mss.MSS()` worker, computes OpenCV grayscale diff & 3-tier change levels, publishes to `LatestFrameBuffer`. |
+| `app/perception/privacy.py` | IMPLEMENTED | Evaluates foreground Win32 window process/title & UAC `OpenInputDesktop` state (`PRIVACY_FAIL_CLOSED=true`), pausing Gemini inference and redacting titles when sensitive/unknown. |
 | `app/perception/audio.py` & `vad.py` | IMPLEMENTED | Explicit mic activation, `sounddevice` capture into bounded `AudioFrameBuffer`, Silero ONNX/WebRTC VAD segmentation, lazy `faster-whisper` STT (CPU `int8` + CUDA fallback), transcript validation, and `IntentManager` updates. |
 | `app/intelligence/commands.py` | IMPLEMENTED | Strict Pydantic v2 `ComputerCommand` (`extra="forbid"`) and `CommandBatch` schemas. |
 | `app/intelligence/intent.py` | IMPLEMENTED | Updates `intent_version` on new instructions and checks whether prior versions are superseded. |
 | `app/intelligence/gemini.py` | IMPLEMENTED | Lazy `google-genai` (`3.12.0`) client, `prepare_screen_frame_for_api`, atomic `SessionBudgetLimiter` reservation, duplicate suppression, bounded transient retries with jitter, mid-flight stale rejection, and `usage_metadata` extraction (verified with mocked SDK). |
-| `app/execution/validator.py` & `coordinates.py` | IMPLEMENTED | Independent 8-gate safety firewall (`EXECUTION_ENABLED`, emergency stop, allowlist, intent version, command age, key/text validation, DPI/bounds certainty, confirmation). |
+| `app/execution/validator.py` & `coordinates.py` | IMPLEMENTED | Independent 8-gate safety firewall (`EXECUTION_ENABLED`, emergency stop, allowlist, intent version, command age, key/text validation, DPI/bounds certainty, confirmation) + `WindowsMonitorDiscovery` (`EnumDisplayMonitors`/`GetDpiForMonitor`) & mixed-DPI/topology-change rejection. |
 | `app/execution/controller.py`, `mouse.py`, `keyboard.py`, `emergency.py`, `results.py` | IMPLEMENTED | Sequential `ThreadPoolExecutor(max_workers=1)` PyAutoGUI (`FAILSAFE=True`) dispatch, guaranteed modifier/button `finally` release, dry-run mode, `ExecutionResult` reporting, and non-GUI Win32 emergency hotkey monitor. |
 | `app/monitoring/logger.py` / `metrics.py` | IMPLEMENTED | Secret-redacting formatter/filter, JSON logging, `perf_counter` stage latency tracking, real event counters. |
 
@@ -116,7 +117,9 @@ sequenceDiagram
 flowchart TD
     RawScreen["Raw Desktop Pixels"] -->|"Local grayscale absdiff"| DiffCheck{"change_score >= threshold?"}
     DiffCheck -->|"No (static screen)"| DropLocal["Discard locally (0 API cost)"]
-    DiffCheck -->|"Yes"| FrameBuf["LatestFrameBuffer (overwrites unread older frame)"]
+    DiffCheck -->|"Yes"| PrivGate{"PrivacyGate Allowed?"}
+    PrivGate -->|"No / UAC / Unknown"| PrivPause["Clear frame & pause inference"]
+    PrivGate -->|"Yes"| FrameBuf["LatestFrameBuffer (overwrites unread older frame)"]
 
     FrameBuf -->|"Pop latest frame"| AgeCheck{"age_ms <= FRAME_MAX_AGE_MS?"}
     AgeCheck -->|"Expired"| DropExpired["Drop stale frame"]
@@ -124,9 +127,9 @@ flowchart TD
 
     BudgetCheck -->|"Blocked (budget/cooldown/duplicate)"| SkipInfer["Skip Gemini call & log counter"]
     BudgetCheck -->|"Allowed"| Compress["prepare_image_for_api (resize + JPEG)"]
-    Compress -->|"HTTPS (PLANNED)"| Model["Gemini Multimodal Model"]
-    Model -->|"JSON -> ComputerCommand"| ExecGate["ActionValidator (allowlist, version, age, bounds, confirm)"]
-    ExecGate -->|"Approved (PLANNED)"| OSInput["Windows Input Dispatch"]
+    Compress -->|"HTTPS (AI_ENABLED=true)"| Model["Gemini Multimodal Model"]
+    Model -->|"JSON -> ComputerCommand"| ExecGate["ActionValidator (allowlist, version, age, bounds/DPI, confirm)"]
+    ExecGate -->|"Approved (EXECUTION_ENABLED=true)"| OSInput["Windows Input Dispatch + Screen Verify"]
     ExecGate -->|"Rejected"| AuditLog["Increment rejection metric & log reason"]
 ```
 
@@ -193,10 +196,10 @@ Because Gemini API credits are strictly limited, SkyPilot AI embeds cost protect
 | :--- | :--- | :--- | :--- |
 | 1 | `AI_ENABLED` defaults to `false` | `AppSettings.ai_enabled = False`; `GeminiClient` raises `GeminiInferenceBlockedError` when disabled. | IMPLEMENTED |
 | 2 | Zero API calls at startup | `main.py` and `Orchestrator.start_dry_run()` never invoke `GeminiClient.infer_actions`. | IMPLEMENTED |
-| 3 | Do not send every screenshot | `OBSERVE` filters frames locally before `INFER` wakes. | DESIGNED / BOUNDARY |
+| 3 | Do not send every screenshot | `OBSERVE` filters unchanged/minor frames locally and `PrivacyGate` blocks sensitive/unknown frames before `INFER`. | IMPLEMENTED |
 | 4 | Local OpenCV change detection | `ScreenObserver` + `cv2.absdiff` + `SCREEN_CHANGE_THRESHOLD` filter static/minor frames locally. | IMPLEMENTED |
 | 5 | Local speech recognition | `AudioObserver` + `VoiceActivityDetector` + `SpeechTranscriber` run locally with CPU `int8` fallback (no cloud audio). | IMPLEMENTED |
-| 6 | Send frames only on new decision | `INFER` only runs when active intent + new visual change or post-action verification requires it. | PLANNED |
+| 6 | Send frames only on new decision | `Orchestrator` triggers `INFER` on new `USER_INSTRUCTION_UPDATED` or `SIGNIFICANT` `SCREEN_FRAME_UPDATED` with active intent. | IMPLEMENTED |
 | 7 | Resize images before submission | `prepare_image_for_api()` downscales longest edge to `AI_MAX_IMAGE_DIMENSION`. | IMPLEMENTED |
 | 8 | JPEG compression | `prepare_image_for_api()` encodes optimized JPEG at `AI_IMAGE_JPEG_QUALITY`. | IMPLEMENTED |
 | 9 | Request deduplication | `SessionBudgetLimiter` rejects identical `(frame_hash, intent_version)` pairs (`duplicate_frame_and_intent`). | IMPLEMENTED |

@@ -6,6 +6,10 @@ from app.execution.coordinates import (
     CoordinateMappingError,
     MappedCoordinates,
     MonitorGeometry,
+    MonitorTopologySnapshot,
+    WindowsMonitorDiscovery,
+    build_topology_snapshot,
+    discover_win32_monitors,
 )
 from app.execution.emergency import EmergencyStopController
 from app.execution.keyboard import KeyboardExecutor
@@ -32,6 +36,10 @@ __all__ = [
     "KeyboardExecutor",
     "MappedCoordinates",
     "MonitorGeometry",
+    "MonitorTopologySnapshot",
     "MouseExecutor",
     "ValidationResult",
+    "WindowsMonitorDiscovery",
+    "build_topology_snapshot",
+    "discover_win32_monitors",
 ]

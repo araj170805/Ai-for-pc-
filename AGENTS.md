@@ -80,6 +80,9 @@ docs/              # ARCHITECTURE.md, DEVELOPMENT.md, SECURITY.md
 - Every desktop action must validate against `ComputerCommand` (Pydantic `extra="forbid"`), `ActionValidator` (allowlist, key/text safety, screen dimensions, command age, intent version, emergency stop, confirmation gate), and `CoordinateMapper` (rejecting uncertain DPI/aspect mappings).
 - Never disable `pyautogui.FAILSAFE`; keep `pyautogui.FAILSAFE = True` before every live dispatch, run automation sequentially on a single dedicated worker thread, and release held modifiers/buttons in `finally` blocks.
 - Always provide an emergency stop path (`EmergencyStopController` / `Orchestrator.emergency_stop`) independent of any GUI event loop.
+- Keep `PRIVACY_GATE_ENABLED=true` and `PRIVACY_FAIL_CLOSED=true` by default via `PrivacyGate` (`app/perception/privacy.py`); never log sensitive window titles and always pause `INFER` on UAC/unknown/blocked windows.
+- Reuse `WindowsMonitorDiscovery` (`app/execution/coordinates.py`) cleanly without changing Windows display resolution or DPI settings programmatically; reject mixed-DPI or mid-flight topology changes.
+- In `--interactive` mode (`main.py`), never auto-enable screen, microphone, AI, or execution; require explicit flags plus explicit confirmation prompts.
 
 ---
 
@@ -124,4 +127,4 @@ docs/              # ARCHITECTURE.md, DEVELOPMENT.md, SECURITY.md
 - **Git Hygiene**: Verify `git status` and `.gitignore` before committing; never commit `.env`, `.venv/`, or local model weights.
 - Keep `LatestInferenceQueue` (capacity 1, preserving `user_instruction` priority) and `BoundedBatchQueue` (capacity 4) bounded; never allow static screen refreshes to flood Gemini inference or stale commands to outlive an updated `intent_version`.
 - When `EXECUTE` is cancelled while a synchronous PyAutoGUI worker call may still be in flight, mark `execution_uncertain_in_flight` and refuse further dispatch rather than risking overlapping desktop input.
-- Keep `README.md`, `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, and `docs/SECURITY.md` aligned with actual implemented code and commands.
+- Keep `README.md`, `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, `docs/SECURITY.md`, `docs/SECURITY_REVIEW.md`, and `docs/LIVE_DEMO_GUIDE.md` aligned with actual implemented code and commands.

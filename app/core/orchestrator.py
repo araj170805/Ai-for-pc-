@@ -24,6 +24,11 @@ from app.core.events import (
 )
 from app.core.state import ActiveIntent, AgentLifecycleState, SessionBudgetLimiter, SharedState
 from app.execution.controller import ConfirmationCallback, ExecutionController
+from app.execution.coordinates import (
+    MonitorGeometry,
+    MonitorTopologySnapshot,
+    WindowsMonitorDiscovery,
+)
 from app.execution.emergency import EmergencyStopController
 from app.intelligence.commands import BatchStatus, CommandBatch, ComputerCommand
 from app.intelligence.gemini import (
@@ -46,6 +51,7 @@ from app.perception.audio import (
     AudioTranscriptionError,
     VoiceListener,
 )
+from app.perception.privacy import PrivacyDecision, PrivacyGate
 from app.perception.screen import ScreenCaptureError, ScreenObserver
 
 
@@ -67,6 +73,9 @@ class Orchestrator:
         dry_run_execution: bool = False,
         enable_hotkey_monitor: bool = False,
         enable_screen_loop: bool = True,
+        privacy_gate: PrivacyGate | None = None,
+        monitor_discovery: WindowsMonitorDiscovery | None = None,
+        allow_mixed_dpi: bool = False,
     ) -> None:
         self.settings = settings
         self.logger = logger or logging.getLogger("skypilot.orchestrator")
@@ -74,6 +83,7 @@ class Orchestrator:
         self._dry_run_execution = dry_run_execution
         self._enable_hotkey_monitor = enable_hotkey_monitor
         self._enable_screen_loop = enable_screen_loop
+        self._allow_mixed_dpi = allow_mixed_dpi
 
         self.budget_limiter = SessionBudgetLimiter(
             max_calls_per_minute=settings.ai_max_calls_per_minute,
@@ -120,6 +130,10 @@ class Orchestrator:
             metrics=self.metrics,
             logger=self.logger,
         )
+        self.privacy_gate = privacy_gate or PrivacyGate(settings=settings)
+        self.monitor_discovery = monitor_discovery
+        self._baseline_topology: MonitorTopologySnapshot | None = None
+        self._privacy_paused = False
 
         self.execution_controller = execution_controller or ExecutionController(
             settings=settings,
@@ -182,6 +196,7 @@ class Orchestrator:
         self._shutdown_reason = reason.strip() or "shutdown_requested"
         self._stop_event.set()
         self.state.intent_changed_event.set()
+        self.state.frame_updated_event.set()
         self.inference_queue.wake()
         self.batch_queue.wake()
 
@@ -195,6 +210,11 @@ class Orchestrator:
         self._stop_event.clear()
         self._shutdown_reason = None
         self._execution_uncertain_in_flight = False
+        self._privacy_paused = False
+        if self.monitor_discovery is not None:
+            self._baseline_topology = self.monitor_discovery.snapshot()
+        else:
+            self._baseline_topology = None
         await self.state.set_lifecycle_state(AgentLifecycleState.STARTING)
 
         try:
@@ -380,8 +400,83 @@ class Orchestrator:
         for batch in kept:
             self.batch_queue.put(batch)
 
+    def _check_privacy(self) -> PrivacyDecision:
+        """Evaluate active window privacy and emit pause/resume events on transitions."""
+        decision = self.privacy_gate.evaluate()
+        if not decision.allowed:
+            if not self._privacy_paused:
+                self._privacy_paused = True
+                self._publish_event(
+                    LoopName.OBSERVE,
+                    EventType.PRIVACY_PAUSE_DETECTED,
+                    {
+                        "reason": decision.reason,
+                        "category": decision.category,
+                        "label": decision.redacted_label,
+                        "uncertain": decision.is_uncertain,
+                    },
+                )
+                self.logger.warning(
+                    "Privacy gate paused inference (%s: %s).",
+                    decision.reason,
+                    decision.redacted_label,
+                )
+        elif self._privacy_paused:
+            self._privacy_paused = False
+            self._publish_event(
+                LoopName.OBSERVE,
+                EventType.PRIVACY_RESUMED,
+                {
+                    "reason": decision.reason,
+                    "label": decision.redacted_label,
+                },
+            )
+            self.logger.info("Privacy gate resumed inference (%s).", decision.redacted_label)
+        return decision
+
+    async def verify_screen_change_since(
+        self,
+        *,
+        previous_frame_id: int | None,
+        previous_image_hash: str | None,
+        timeout_seconds: float = 2.0,
+    ) -> tuple[bool, ScreenFrame | None]:
+        """Wait briefly for a newer non-blocked ScreenFrame and report visual change."""
+        deadline = time.perf_counter() + max(0.05, timeout_seconds)
+        latest = self.state.latest_screen_frame
+        if latest is not None and (
+            previous_frame_id is None or latest.frame_id > previous_frame_id
+        ):
+            if previous_image_hash is None or latest.image_hash != previous_image_hash:
+                return True, latest
+
+        while time.perf_counter() < deadline and not self._stop_event.is_set():
+            self.state.frame_updated_event.clear()
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(self.state.frame_updated_event.wait(), timeout=remaining)
+            except TimeoutError:
+                break
+            latest = self.state.latest_screen_frame
+            if latest is None:
+                continue
+            if previous_frame_id is None or latest.frame_id > previous_frame_id:
+                if previous_image_hash is None or latest.image_hash != previous_image_hash:
+                    return True, latest
+        return False, self.state.latest_screen_frame
+
     async def _handle_observed_frame(self, frame: ScreenFrame) -> None:
         if self._stop_event.is_set() or self.state.emergency_stop_event.is_set():
+            return
+
+        privacy = self._check_privacy()
+        if not privacy.allowed:
+            self.metrics.increment("privacy_frames_blocked")
+            await self.state.clear_screen_frame()
+            if self.state.active_intent is not None:
+                self._awaiting_first_frame_version = self.state.active_intent.version
             return
 
         if frame.change_level == ChangeLevel.SIGNIFICANT or self.state.latest_screen_frame is None:
@@ -514,6 +609,13 @@ class Orchestrator:
                 self.metrics.increment("ai_requests_blocked_stale_frame")
                 continue
 
+            privacy = self._check_privacy()
+            if not privacy.allowed:
+                self.metrics.increment("ai_requests_blocked_privacy")
+                await self.state.clear_screen_frame()
+                self._awaiting_first_frame_version = intent.version
+                continue
+
             self._publish_event(
                 LoopName.INFER,
                 EventType.INFERENCE_REQUESTED,
@@ -602,13 +704,21 @@ class Orchestrator:
 
         batch_task = asyncio.create_task(self.batch_queue.get(), name="wait-batch-queue")
         cmd_task = asyncio.create_task(self.command_queue.get(), name="wait-legacy-queue")
-        done, pending = await asyncio.wait(
-            {batch_task, cmd_task},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for p in pending:
-            p.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        try:
+            done, pending = await asyncio.wait(
+                {batch_task, cmd_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        except BaseException:
+            for task in (batch_task, cmd_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(batch_task, cmd_task, return_exceptions=True)
+            raise
 
         if batch_task in done:
             item = batch_task.result()
@@ -649,13 +759,23 @@ class Orchestrator:
                 },
             )
 
+            topology: MonitorTopologySnapshot | None = None
+            monitor_geometry: MonitorGeometry | None = None
+            if self.monitor_discovery is not None:
+                topology = self.monitor_discovery.snapshot()
+                monitor_geometry = topology.get_monitor(self.settings.screen_monitor_index)
+
             self._execution_in_flight = True
             try:
                 report = await self.execution_controller.execute_batch(
                     batch,
                     current_intent_version=self.state.intent_version,
                     screen_dimensions=self.state.screen_dimensions,
+                    monitor_geometry=monitor_geometry,
                     dry_run=self._dry_run_execution,
+                    topology=topology,
+                    previous_topology=self._baseline_topology,
+                    allow_mixed_dpi=self._allow_mixed_dpi,
                 )
             except asyncio.CancelledError:
                 self._execution_uncertain_in_flight = True

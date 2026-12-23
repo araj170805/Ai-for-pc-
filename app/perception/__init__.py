@@ -17,6 +17,12 @@ from app.perception.audio import (
     resolve_input_device,
     validate_transcript_result,
 )
+from app.perception.privacy import (
+    ForegroundWindowInfo,
+    PrivacyDecision,
+    PrivacyGate,
+    inspect_win32_foreground_window,
+)
 from app.perception.screen import (
     InvalidMonitorError,
     MonitorInfo,
@@ -42,8 +48,11 @@ __all__ = [
     "AudioObserverStats",
     "AudioPermissionError",
     "AudioTranscriptionError",
+    "ForegroundWindowInfo",
     "InvalidMonitorError",
     "MonitorInfo",
+    "PrivacyDecision",
+    "PrivacyGate",
     "ScreenCaptureError",
     "ScreenObserver",
     "ScreenObserverStats",
@@ -55,6 +64,7 @@ __all__ = [
     "VadError",
     "VoiceActivityDetector",
     "VoiceListener",
+    "inspect_win32_foreground_window",
     "list_input_devices",
     "resolve_input_device",
     "validate_transcript_result",

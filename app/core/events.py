@@ -30,6 +30,8 @@ class EventType(StrEnum):
     COMMAND_EXECUTION_STARTED = "command_execution_started"
     COMMAND_EXECUTION_COMPLETED = "command_execution_completed"
     EMERGENCY_STOP_TRIGGERED = "emergency_stop_triggered"
+    PRIVACY_PAUSE_DETECTED = "privacy_pause_detected"
+    PRIVACY_RESUMED = "privacy_resumed"
     SYSTEM_SHUTDOWN = "system_shutdown"
 
 

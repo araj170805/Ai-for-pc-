@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from app.core.config import ActionType, AppSettings
-from app.execution.coordinates import MonitorGeometry
+from app.execution.coordinates import MonitorGeometry, MonitorTopologySnapshot
 from app.execution.validator import ActionValidator
 from app.intelligence.commands import ComputerCommand, ScrollDirection
 
@@ -132,6 +132,9 @@ class MouseExecutor:
         confirmed: bool = False,
         dry_run: bool = False,
         monitor_geometry: MonitorGeometry | None = None,
+        topology: MonitorTopologySnapshot | None = None,
+        previous_topology: MonitorTopologySnapshot | None = None,
+        allow_mixed_dpi: bool = False,
     ) -> tuple[int | None, int | None]:
         """Validate and dispatch a mouse command on the automation worker."""
         if command.action not in self.SUPPORTED_ACTIONS:
@@ -145,6 +148,9 @@ class MouseExecutor:
             confirmed=confirmed,
             dry_run=dry_run,
             monitor_geometry=monitor_geometry,
+            topology=topology,
+            previous_topology=previous_topology,
+            allow_mixed_dpi=allow_mixed_dpi,
         )
         if not result.is_valid:
             raise ExecutionBlockedError(f"Mouse command rejected: {result.rejection_reason}")

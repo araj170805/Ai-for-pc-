@@ -4,19 +4,36 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
-from app.core.config import ActionType, AppSettings, ConfigurationError, load_settings
-from app.core.events import AsyncEventBus, LatestFrameBuffer, ScreenFrame, TranscriptEvent
+from app.core.config import (
+    _PLACEHOLDER_VALUES,
+    ActionType,
+    AppSettings,
+    ConfigurationError,
+    load_settings,
+)
+from app.core.events import (
+    AsyncEventBus,
+    EventType,
+    LatestFrameBuffer,
+    ScreenFrame,
+    TranscriptEvent,
+)
 from app.core.orchestrator import Orchestrator
 from app.core.state import SessionBudgetLimiter, SharedState
-from app.execution.controller import ExecutionController
+from app.execution.controller import ConfirmationCallback, ExecutionController
+from app.execution.coordinates import WindowsMonitorDiscovery
+from app.execution.emergency import EmergencyStopController
 from app.intelligence.commands import CommandBatch, ComputerCommand, Coordinates, ScrollDirection
+from app.intelligence.gemini import GeminiClient
 from app.intelligence.intent import IntentManager
-from app.monitoring.logger import configure_logging
+from app.monitoring.logger import configure_logging, redact_text
 from app.monitoring.metrics import MetricsCollector
 from app.perception.audio import (
     AudioCaptureError,
@@ -24,6 +41,7 @@ from app.perception.audio import (
     AudioTranscriptionError,
     list_input_devices,
 )
+from app.perception.privacy import PrivacyGate
 from app.perception.screen import ScreenCaptureError, ScreenObserver
 
 
@@ -64,6 +82,41 @@ def build_parser() -> argparse.ArgumentParser:
         help="Validate a sample CommandBatch through ExecutionController in dry-run mode.",
     )
     parser.add_argument(
+        "--interactive",
+        action="store_true",
+        help="Run the unified interactive four-loop Orchestrator with safe defaults.",
+    )
+    parser.add_argument(
+        "--enable-screen",
+        action="store_true",
+        help="Request explicit screen observation activation in --interactive mode.",
+    )
+    parser.add_argument(
+        "--enable-audio",
+        action="store_true",
+        help="Request explicit microphone activation in --interactive mode.",
+    )
+    parser.add_argument(
+        "--enable-ai",
+        action="store_true",
+        help="Request explicit Gemini inference activation in --interactive mode.",
+    )
+    parser.add_argument(
+        "--enable-execution",
+        action="store_true",
+        help="Request explicit live desktop execution opt-in in --interactive mode.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run --interactive execution loop in dry-run mode (no real desktop input).",
+    )
+    parser.add_argument(
+        "--instruction",
+        default=None,
+        help="Optional initial instruction to submit once in --interactive mode.",
+    )
+    parser.add_argument(
         "--activate-mic",
         action="store_true",
         help="Explicitly activate microphone for --listen-demo without prompt.",
@@ -72,7 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--duration",
         type=float,
         default=None,
-        help="Optional duration in seconds for --observe-demo or --listen-demo.",
+        help="Optional duration in seconds for demos or --interactive.",
     )
     parser.add_argument(
         "--monitor",
@@ -364,7 +417,372 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.execute_dry_run:
         return asyncio.run(_run_execute_dry_run(settings))
 
+    if args.interactive:
+        try:
+            return asyncio.run(
+                run_interactive_session(
+                    settings,
+                    enable_screen=args.enable_screen,
+                    enable_audio=args.enable_audio,
+                    enable_ai=args.enable_ai,
+                    enable_execution=args.enable_execution,
+                    dry_run=args.dry_run,
+                    duration_seconds=args.duration,
+                    instruction=args.instruction,
+                    json_logs=args.json_logs,
+                )
+            )
+        except KeyboardInterrupt:
+            print("\nInteractive session interrupted by user; resources released.")
+            return 0
+        except ConfigurationError as exc:
+            print(f"Interactive configuration error: {exc}", file=sys.stderr)
+            return 2
+
     return asyncio.run(_run_foundation(settings, json_logs=args.json_logs))
+
+
+def _prompt_yes_no(
+    prompt: str,
+    *,
+    input_fn: Callable[[str], str],
+) -> bool:
+    try:
+        answer = input_fn(prompt)
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def resolve_interactive_settings(
+    base_settings: AppSettings,
+    *,
+    enable_screen: bool = False,
+    enable_audio: bool = False,
+    enable_ai: bool = False,
+    enable_execution: bool = False,
+    dry_run: bool = False,
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], None] = print,
+) -> tuple[AppSettings, bool]:
+    """Return safe interactive AppSettings + screen_enabled after explicit opt-in prompts.
+
+    Every capability starts DISABLED regardless of ambient `.env` values and is enabled
+    only if both requested via explicit flag and confirmed interactively by the user.
+    Enabling AI never enables desktop execution automatically.
+    """
+    screen_active = False
+    if enable_screen:
+        screen_active = _prompt_yes_no(
+            "Confirm enabling Screen Observation (OBSERVE)? [y/N]: ",
+            input_fn=input_fn,
+        )
+        if not screen_active:
+            output_fn("Screen observation kept DISABLED by user choice.")
+
+    audio_active = False
+    if enable_audio:
+        audio_active = _prompt_yes_no(
+            "Confirm activating local Microphone capture (LISTEN; no cloud upload)? [y/N]: ",
+            input_fn=input_fn,
+        )
+        if not audio_active:
+            output_fn("Microphone capture kept DISABLED by user choice.")
+
+    ai_active = False
+    if enable_ai:
+        key_val = (
+            base_settings.gemini_api_key.get_secret_value().strip()
+            if base_settings.gemini_api_key is not None
+            else ""
+        )
+        if not key_val or key_val.lower() in _PLACEHOLDER_VALUES:
+            raise ConfigurationError(
+                "AI activation requested (--enable-ai), but GEMINI_API_KEY is missing or "
+                "contains a placeholder value."
+            )
+        if not base_settings.gemini_model.strip():
+            raise ConfigurationError(
+                "AI activation requested (--enable-ai), but GEMINI_MODEL is empty."
+            )
+        ai_active = _prompt_yes_no(
+            "Confirm enabling Gemini API inference "
+            f"(model={base_settings.gemini_model}, "
+            f"session_cap={base_settings.ai_max_calls_per_session}, "
+            f"max_rpm={base_settings.ai_max_calls_per_minute})? [y/N]: ",
+            input_fn=input_fn,
+        )
+        if not ai_active:
+            output_fn("Gemini API inference kept DISABLED by user choice.")
+
+    execution_active = False
+    if enable_execution and not dry_run:
+        try:
+            answer = input_fn(
+                "SECURITY WARNING: Live Windows mouse/keyboard execution requested.\n"
+                "Execution will still require per-action approval.\n"
+                "Type 'ENABLE EXECUTION' to confirm (anything else keeps execution DISABLED): "
+            )
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        execution_active = answer.strip() == "ENABLE EXECUTION"
+        if not execution_active:
+            output_fn("Desktop execution kept DISABLED by user choice.")
+
+    effective = base_settings.model_copy(
+        update={
+            "audio_enabled": audio_active,
+            "ai_enabled": ai_active,
+            "execution_enabled": execution_active,
+            "require_action_confirmation": True,
+        }
+    )
+    return effective, screen_active
+
+
+def build_interactive_confirmation_handler(
+    *,
+    settings: AppSettings,
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], None] = print,
+) -> ConfirmationCallback:
+    """Create an async non-blocking per-action confirmation callback for interactive runs."""
+    prompt_lock = asyncio.Lock()
+    secrets = settings.secret_values()
+
+    async def _confirm(command: ComputerCommand) -> bool:
+        async with prompt_lock:
+            details: list[str] = [f"action={command.action.value}"]
+            if command.x is not None and command.y is not None:
+                details.append(f"coords=({command.x}, {command.y})")
+            if command.text is not None:
+                safe_preview = redact_text(command.text, secrets=secrets)
+                if len(safe_preview) > 40:
+                    safe_preview = f"{safe_preview[:40]}..."
+                details.append(f"text_len={len(command.text)} preview={safe_preview!r}")
+            if command.key is not None:
+                details.append(f"key={command.key!r}")
+            if command.scroll_direction is not None and command.scroll_amount is not None:
+                details.append(
+                    f"scroll={command.scroll_direction.value}:{command.scroll_amount}"
+                )
+            if command.wait_ms is not None:
+                details.append(f"wait_ms={command.wait_ms}")
+            safe_reason = redact_text(command.reasoning_summary, secrets=secrets)
+            output_fn(
+                "\n[PROPOSED ACTION] "
+                + ", ".join(details)
+                + f" | v={command.intent_version} | reason={safe_reason!r}"
+            )
+            return await asyncio.to_thread(
+                _prompt_yes_no,
+                "Approve executing this action? [y/N]: ",
+                input_fn=input_fn,
+            )
+
+    return _confirm
+
+
+async def run_interactive_session(
+    base_settings: AppSettings,
+    *,
+    enable_screen: bool = False,
+    enable_audio: bool = False,
+    enable_ai: bool = False,
+    enable_execution: bool = False,
+    dry_run: bool = False,
+    duration_seconds: float | None = None,
+    instruction: str | None = None,
+    json_logs: bool = False,
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], None] = print,
+    screen_observer: ScreenObserver | None = None,
+    audio_observer: AudioObserver | None = None,
+    gemini_client: GeminiClient | None = None,
+    execution_controller: ExecutionController | None = None,
+    emergency_controller: EmergencyStopController | None = None,
+    privacy_gate: PrivacyGate | None = None,
+    monitor_discovery: WindowsMonitorDiscovery | None = None,
+    mss_factory: Callable[[], Any] | None = None,
+    gemini_client_factory: Callable[[str, float], Any] | None = None,
+    pyautogui_factory: Callable[[], Any] | None = None,
+) -> int:
+    """Run SkyPilot AI interactively using the existing Orchestrator with safe defaults."""
+    settings, screen_active = resolve_interactive_settings(
+        base_settings,
+        enable_screen=enable_screen,
+        enable_audio=enable_audio,
+        enable_ai=enable_ai,
+        enable_execution=enable_execution,
+        dry_run=dry_run,
+        input_fn=input_fn,
+        output_fn=output_fn,
+    )
+    logger = configure_logging(
+        level=settings.log_level,
+        json_format=json_logs,
+        secrets=settings.secret_values(),
+    )
+
+    output_fn("=== SkyPilot AI Interactive Session (Safe Defaults Enforced) ===")
+    output_fn(json.dumps(settings.safe_summary(), indent=2))
+    output_fn(
+        "Engines -> "
+        f"OBSERVE={'ENABLED' if screen_active else 'DISABLED'} | "
+        f"LISTEN={'ENABLED' if settings.audio_enabled else 'DISABLED'} | "
+        f"INFER={'ENABLED' if settings.ai_enabled else 'DISABLED'} | "
+        f"EXECUTE={'DRY-RUN' if dry_run else ('ENABLED' if settings.execution_enabled else 'DISABLED')} | "
+        f"PRIVACY_GATE={'ENABLED' if settings.privacy_gate_enabled else 'DISABLED'}"
+    )
+    output_fn(
+        f"EMERGENCY STOP: Press '{settings.execution_emergency_hotkey}' or Ctrl+C at any time "
+        "to halt execution and release held inputs."
+    )
+
+    confirmation_handler = build_interactive_confirmation_handler(
+        settings=settings,
+        input_fn=input_fn,
+        output_fn=output_fn,
+    )
+    orchestrator = Orchestrator(
+        settings,
+        logger=logger,
+        screen_observer=screen_observer,
+        audio_observer=audio_observer,
+        gemini_client=gemini_client,
+        execution_controller=execution_controller,
+        emergency_controller=emergency_controller,
+        confirmation_handler=confirmation_handler,
+        dry_run_execution=dry_run,
+        enable_hotkey_monitor=settings.execution_enabled and not dry_run,
+        enable_screen_loop=screen_active,
+        privacy_gate=privacy_gate,
+        monitor_discovery=monitor_discovery or WindowsMonitorDiscovery(),
+    )
+    if mss_factory is not None and screen_observer is None:
+        orchestrator.screen_observer = ScreenObserver(
+            settings=settings,
+            metrics=orchestrator.metrics,
+            frame_buffer=orchestrator.frame_buffer,
+            mss_factory=mss_factory,
+        )
+    if gemini_client_factory is not None and gemini_client is None:
+        orchestrator.gemini_client = GeminiClient(
+            settings=settings,
+            budget_limiter=orchestrator.budget_limiter,
+            intent_manager=orchestrator.intent_manager,
+            metrics=orchestrator.metrics,
+            logger=logger,
+            client_factory=gemini_client_factory,
+        )
+    if pyautogui_factory is not None and execution_controller is None:
+        orchestrator.execution_controller.mouse_executor._backend_factory = pyautogui_factory
+        orchestrator.execution_controller.keyboard_executor._backend_factory = pyautogui_factory
+
+    if settings.audio_enabled and orchestrator.audio_observer is not None:
+        orchestrator.audio_observer._allow_activation = True
+
+    pre_exec_frame_id: int | None = None
+    pre_exec_frame_hash: str | None = None
+    outcome_verified: bool | None = None
+    exec_done_event = asyncio.Event()
+
+    async def _watch_events() -> None:
+        nonlocal pre_exec_frame_id, pre_exec_frame_hash, outcome_verified
+        while not orchestrator._stop_event.is_set():
+            try:
+                event = await asyncio.wait_for(orchestrator.event_bus.get(), timeout=0.25)
+            except TimeoutError:
+                continue
+            payload: Any = event.payload if isinstance(event.payload, dict) else {}
+
+            if event.event_type == EventType.PRIVACY_PAUSE_DETECTED.value:
+                output_fn(
+                    f"[PRIVACY] Paused frame inference ({payload.get('reason')}: "
+                    f"{payload.get('label')})."
+                )
+            elif event.event_type == EventType.PRIVACY_RESUMED.value:
+                output_fn(f"[PRIVACY] Resumed on safe window ({payload.get('label')}).")
+            elif event.event_type == EventType.SPEECH_TRANSCRIBED.value:
+                output_fn(
+                    f"[LISTEN] Voice transcript accepted (intent_v={payload.get('intent_version')})."
+                )
+            elif event.event_type == EventType.INFERENCE_COMPLETED.value:
+                output_fn(
+                    f"[INFER] batch intent_v={payload.get('intent_version')} "
+                    f"status={payload.get('status')} commands={payload.get('command_count')}"
+                )
+                if int(payload.get("command_count", 0)) == 0:
+                    exec_done_event.set()
+            elif event.event_type == EventType.COMMAND_EXECUTION_STARTED.value:
+                latest = orchestrator.state.latest_screen_frame
+                if latest is not None:
+                    pre_exec_frame_id = latest.frame_id
+                    pre_exec_frame_hash = latest.image_hash
+            elif event.event_type == EventType.COMMAND_EXECUTION_COMPLETED.value:
+                executed = int(payload.get("executed", 0))
+                output_fn(
+                    f"[EXECUTE] executed={executed}, dry_run={payload.get('dry_run', 0)}, "
+                    f"rejected={payload.get('rejected', 0)}, failed={payload.get('failed', 0)}, "
+                    f"stale={payload.get('stale', 0)}"
+                )
+                if executed > 0 and screen_active:
+                    changed, post_frame = await orchestrator.verify_screen_change_since(
+                        previous_frame_id=pre_exec_frame_id,
+                        previous_image_hash=pre_exec_frame_hash,
+                        timeout_seconds=1.5,
+                    )
+                    outcome_verified = changed
+                    if changed and post_frame is not None:
+                        output_fn(
+                            f"[VERIFY] Post-execution screen change observed "
+                            f"(frame_id={post_frame.frame_id})."
+                        )
+                    else:
+                        output_fn(
+                            "[VERIFY] No post-execution screen change observed within window."
+                        )
+                exec_done_event.set()
+            elif event.event_type == EventType.EMERGENCY_STOP_TRIGGERED.value:
+                output_fn(f"[EMERGENCY STOP] Triggered ({payload.get('reason')}).")
+                exec_done_event.set()
+
+    await orchestrator.start()
+    event_task = asyncio.create_task(_watch_events(), name="interactive-event-watcher")
+
+    try:
+        if instruction is not None and instruction.strip():
+            if screen_active and orchestrator.state.latest_screen_frame is None:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        orchestrator.state.frame_updated_event.wait(),
+                        timeout=2.0,
+                    )
+            await orchestrator.submit_instruction(instruction.strip(), source="cli")
+            if duration_seconds is None and settings.ai_enabled:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(exec_done_event.wait(), timeout=10.0)
+        elif duration_seconds is not None:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(orchestrator._stop_event.wait(), timeout=duration_seconds)
+        else:
+            output_fn("Interactive session active. Press Ctrl+C to stop.")
+            await orchestrator._stop_event.wait()
+    finally:
+        orchestrator.request_shutdown("interactive_complete")
+        await orchestrator.stop()
+        event_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await event_task
+
+    summary = orchestrator.snapshot_metrics()
+    output_fn(
+        "Interactive summary: "
+        f"state={summary.get('lifecycle_state')} | "
+        f"intent_v={summary.get('intent_version')} | "
+        f"outcome_verified={outcome_verified}"
+    )
+    return 0
 
 
 if __name__ == "__main__":

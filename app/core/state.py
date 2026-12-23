@@ -173,6 +173,7 @@ class SharedState:
         self._emergency_stop_reason: str | None = None
         self.emergency_stop_event = asyncio.Event()
         self.intent_changed_event = asyncio.Event()
+        self.frame_updated_event = asyncio.Event()
         self.budget_limiter = budget_limiter
 
     @property
@@ -224,6 +225,12 @@ class SharedState:
         async with self._lock:
             self._latest_screen_frame = frame
             self._screen_dimensions = (frame.width, frame.height)
+            self.frame_updated_event.set()
+
+    async def clear_screen_frame(self) -> None:
+        """Clear any buffered screen frame (for example while privacy gate is paused)."""
+        async with self._lock:
+            self._latest_screen_frame = None
 
     async def update_intent(self, instruction: str, *, source: str = "voice") -> ActiveIntent:
         """Advance intent version and supersede any prior in-flight commands."""

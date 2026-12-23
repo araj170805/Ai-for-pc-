@@ -21,7 +21,8 @@ SkyPilot AI is designed to observe a real Windows 11 desktop and eventually disp
 - **Local-First Filtering**: `OBSERVE` computes grayscale differences locally (`compute_mean_abs_diff_percent`) and never transmits unchanged frames to Gemini.
 - **No Unbounded Frame Retention**: `LatestFrameBuffer` holds at most one frame in memory and overwrites older unread frames immediately (`Image` bytes are not persisted to disk by default).
 - **Artifact Hygiene**: `artifacts/*` is git-ignored. Sensitive screenshots must never be committed to version control.
-- **Planned Sensitive-Window Guard**: Future `OBSERVE` / `INFER` milestones should detect or pause capture when password managers, banking portals, or UAC prompts are focused.
+- **Sensitive-Window & UAC Privacy Gate (`app/perception/privacy.py`)**: `PrivacyGate` (`PRIVACY_GATE_ENABLED=true`, `PRIVACY_FAIL_CLOSED=true`) inspects Win32 foreground windows (`GetForegroundWindow`, `QueryFullProcessImageNameW`, `OpenInputDesktop`) before frame storage and again before Gemini inference. Password managers, banking/auth titles, UAC secure desktops, and unknown windows pause inference immediately (`PRIVACY_PAUSE_DETECTED`), clear buffered frames, never log window titles, and resume only once a safe window returns (`PRIVACY_RESUMED`).
+- See [SECURITY_REVIEW.md](SECURITY_REVIEW.md) for the Phase 6 submission security review.
 
 ---
 

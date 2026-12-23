@@ -4,7 +4,7 @@
 
 SkyPilot AI is an asynchronous, safety-first Python engineering foundation for a desktop AI agent that observes the Windows 11 screen, listens to live voice instructions locally, reasons over desktop state with Google Gemini, and dispatches strictly validated mouse and keyboard actions.
 
-> **Current Milestone**: **Phases 1–5 (`OBSERVE`, `LISTEN`, `INFER`, `EXECUTE`, and Full 4-Loop `Orchestrator` Integration)** are `IMPLEMENTED` and `TESTED` with mocked/offline QA. Live AI (`AI_ENABLED=false`), live microphone (`AUDIO_ENABLED=false`), and live OS execution (`EXECUTION_ENABLED=false`) remain disabled by default until explicitly enabled by the operator.
+> **Current Milestone**: **Phases 1–6 (`OBSERVE`, `LISTEN`, `INFER`, `EXECUTE`, 4-Loop `Orchestrator`, Sensitive-Window `PrivacyGate`, Win32 DPI/Monitor Topology Validation, and Unified `--interactive` CLI)** are `IMPLEMENTED` and `TESTED` with mocked/offline QA. Live AI (`AI_ENABLED=false`), live microphone (`AUDIO_ENABLED=false`), and live OS execution (`EXECUTION_ENABLED=false`) remain disabled by default until explicitly enabled and confirmed by the operator.
 
 ---
 
@@ -29,7 +29,7 @@ SkyPilot AI establishes a four-loop concurrent architecture (`OBSERVE`, `LISTEN`
 
 ## Core Features
 
-### Implemented in Phases 1–5 (All Four Concurrent Loops Integrated)
+### Implemented in Phases 1–6 (Hardened Four-Loop Agent & Interactive Runner)
 - **Local Screen Perception (`app/perception/screen.py`)**: `ScreenObserver` with Windows monitor selection, dedicated single-thread `mss.MSS()` GDI worker, `time.perf_counter_ns()` timestamps/latencies, monotonic `frame_id`, OpenCV BGRA->grayscale conversion, downsampled `absdiff` change detection (`UNCHANGED`, `MINOR`, `SIGNIFICANT`), duplicate-frame skipping, conditional JPEG encoding, and `LatestFrameBuffer` publishing.
 - **Local Voice Perception (`app/perception/audio.py`, `app/perception/vad.py`)**: `AudioObserver` requiring explicit activation (`AUDIO_ENABLED=true` or interactive/CLI opt-in), non-blocking `sounddevice.InputStream` capture, thread-safe bounded `AudioFrameBuffer` (drop-oldest on saturation), local VAD (`Silero ONNX` via `onnxruntime` primary / `webrtcvad` fallback), stateful `SpeechSegmenter` (pre-roll, min-speech, silence hysteresis, post-roll, max segment duration), lazy-loaded `faster-whisper` (`SpeechTranscriber` on CPU `int8` default or optional CUDA `float16` with automatic CPU fallback), hallucination/duplicate filtering, and `IntentManager` integration updating `SharedState.intent_version`.
 - **Live Local Demos (`main.py`)**:
@@ -43,9 +43,13 @@ SkyPilot AI establishes a four-loop concurrent architecture (`OBSERVE`, `LISTEN`
 - **Secret-Redacting Monitoring (`app/monitoring/`)**: `SecretRedactingFilter` log scrubbing, optional JSON logging, and `time.perf_counter()` / `time.perf_counter_ns()` stage metrics without fabricated token counts.
 - **Benchmarks (`benchmarks/screen_benchmark.py`, `benchmarks/audio_benchmark.py`, `benchmarks/gemini_benchmark.py`, `benchmarks/execution_benchmark.py`, `benchmarks/orchestrator_benchmark.py`)**: Reproducible `time.perf_counter_ns()` benchmarks for screen capture, local VAD/buffering, mocked Gemini pipeline, mocked execution, and mocked four-loop orchestration.
 
-### Planned / Future Enhancements
-- Opt-in live end-to-end interactive CLI session combining all 4 loops with operator confirmation UI.
-- Per-monitor live Windows DPI query (`GetDpiForMonitor`) and sensitive-window privacy filter.
+- **Sensitive-Window & UAC Privacy Gate (`app/perception/privacy.py`)**: `PrivacyGate` evaluates Win32 foreground windows (`GetForegroundWindow`, `QueryFullProcessImageNameW`, `OpenInputDesktop`), blocks password managers, auth/banking titles, UAC prompts, and unknown windows fail-closed before Gemini inference, redacts window titles in logs/events, and resumes automatically once a safe foreground window returns.
+- **Win32 Monitor & DPI Validation (`app/execution/coordinates.py`)**: `WindowsMonitorDiscovery` queries `EnumDisplayMonitors`, `GetMonitorInfoW`, and `GetDpiForMonitor` non-destructively; `CoordinateMapper` distinguishes physical vs logical dimensions and rejects mixed-DPI or mid-flight topology changes instead of clicking ambiguously.
+- **Unified Interactive Runner (`main.py --interactive`)**: Explicit capability opt-in flags (`--enable-screen`, `--enable-audio`, `--enable-ai`, `--enable-execution`, `--dry-run`, `--instruction`) paired with mandatory per-capability prompts, redacted config banner, emergency-stop notice, per-action confirmation (`REQUIRE_ACTION_CONFIRMATION=true`), and post-execution visual change verification.
+
+### Pending Manual Live Opt-In Verification
+- Interactive live session validation combining live microphone STT, live Gemini API, and confirmed Windows Notepad typing simultaneously (follow [docs/LIVE_DEMO_GUIDE.md](docs/LIVE_DEMO_GUIDE.md); never run automatically).
+- Multi-monitor mixed-DPI testing on physical heterogeneous display hardware (verified via mocked Win32 topologies).
 
 ---
 
@@ -77,14 +81,16 @@ SkyPilot AI establishes a four-loop concurrent architecture (`OBSERVE`, `LISTEN`
 flowchart TD
     Screen["Windows 11 Display"] -->|"IMPLEMENTED: MSS + OpenCV Diff"| Observe["OBSERVE Loop (ScreenObserver)"]
     Mic["Microphone"] -->|"IMPLEMENTED: sounddevice + VAD + faster-whisper"| Listen["LISTEN Loop (AudioObserver)"]
-    Observe -->|"LatestFrameBuffer (size 1)"| State["SharedState & SessionBudgetLimiter"]
+    Observe -->|"LatestFrameBuffer (cap=1)"| Privacy{"PrivacyGate (Win32 + UAC)"}
+    Privacy -->|"Safe"| State["SharedState & SessionBudgetLimiter"]
+    Privacy -->|"Sensitive / Unknown"| Pause["Pause Inference (Redact Logs)"]
     Listen -->|"intent_version++"| State
     State -->|"Fresh frame + active intent"| Infer["INFER Loop (LatestInferenceQueue)"]
-    Infer -->|"IMPLEMENTED: Resize + JPEG + Rate Guard"| Gemini["IMPLEMENTED (Mock-Tested): Gemini API"]
-    Gemini -->|"Pydantic CommandBatch"| Validator["ActionValidator"]
+    Infer -->|"IMPLEMENTED: Resize + JPEG + Rate Guard"| Gemini["Gemini API (Opt-In)"]
+    Gemini -->|"Pydantic CommandBatch"| Validator["ActionValidator + DPI/Topology Check"]
     State -->|"intent_version & screen bounds"| Validator
-    Validator -->|"BoundedBatchQueue"| Execute["EXECUTE Loop (ExecutionController)"]
-    Execute -->|"IMPLEMENTED (Mock-Tested): PyAutoGUI FAILSAFE=True"| Desktop["Windows 11 Input"]
+    Validator -->|"BoundedBatchQueue"| Execute["EXECUTE Loop (Confirmed PyAutoGUI FAILSAFE=True)"]
+    Execute -->|"Windows 11 Input"| Desktop["Desktop Outcome -> Re-Verify Frame"]
 ```
 
 ### Four-Loop Explanation
@@ -127,6 +133,7 @@ skypilot-ai/
 │   ├── perception/
 │   │   ├── __init__.py
 │   │   ├── audio.py
+│   │   ├── privacy.py
 │   │   ├── screen.py
 │   │   └── vad.py
 │   ├── intelligence/
@@ -163,12 +170,15 @@ skypilot-ai/
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   ├── DEVELOPMENT.md
+│   ├── LIVE_DEMO_GUIDE.md
 │   ├── PHASE_1_AUDIT.md
 │   ├── PHASE_2_DESIGN.md
 │   ├── PHASE_3_DESIGN.md
 │   ├── PHASE_4_DESIGN.md
 │   ├── PHASE_5_DESIGN.md
-│   └── SECURITY.md
+│   ├── PHASE_6_DESIGN.md
+│   ├── SECURITY.md
+│   └── SECURITY_REVIEW.md
 ├── .env.example
 ├── .gitignore
 ├── AGENTS.md
@@ -259,6 +269,11 @@ When ready to implement and run live capture, voice, Gemini, and desktop automat
 # Validate a sample desktop batch safely in dry-run mode (no OS mouse/keyboard IO)
 .venv\Scripts\python.exe main.py --execute-dry-run
 
+# Unified interactive runner (all engines disabled by default unless opted in & confirmed)
+.venv\Scripts\python.exe main.py --interactive
+.venv\Scripts\python.exe main.py --interactive --enable-screen --enable-ai --dry-run --instruction "Type Hello from SkyPilot into the open Notepad window."
+.venv\Scripts\python.exe main.py --interactive --enable-screen --enable-audio --enable-ai --enable-execution --duration 30
+
 # Emit structured JSON logs
 .venv\Scripts\python.exe main.py --json-logs
 ```
@@ -337,17 +352,16 @@ See [benchmarks/README.md](benchmarks/README.md) for measurement methodology and
 
 ## Current Implementation Status, Limitations & Roadmap
 
-- **Current Status**: Phases 1–5 (`ScreenObserver`, `AudioObserver` + VAD + `faster-whisper`, `GeminiClient` + `CommandBatch` + budget protection, `ExecutionController` + `EmergencyStopController`, and full 4-loop `Orchestrator` integration) are `IMPLEMENTED` and `TESTED` with mocked/offline QA. Live AI, live microphone, and live desktop execution remain disabled by default.
+- **Current Status**: Phases 1–6 (`ScreenObserver`, `PrivacyGate`, `AudioObserver` + VAD + `faster-whisper`, `GeminiClient` + `CommandBatch` + budget protection, `ExecutionController` + `WindowsMonitorDiscovery` + `EmergencyStopController`, full 4-loop `Orchestrator`, and `--interactive` CLI with outcome verification) are `IMPLEMENTED` and `TESTED` with mocked/offline QA. Live AI, live microphone, and live desktop execution remain disabled by default.
 - **Known Limitations**:
-  - Live four-loop end-to-end execution on a real desktop session (with real Gemini + microphone + PyAutoGUI enabled simultaneously) has not yet been exercised in an interactive demo run; unit/integration suites verify mocked four-loop coordination.
+  - Live four-loop end-to-end execution on a real desktop session (with real Gemini + microphone + PyAutoGUI enabled simultaneously) requires manual opt-in verification via [docs/LIVE_DEMO_GUIDE.md](docs/LIVE_DEMO_GUIDE.md); automated CI/pytest suites exercise mocked hardware/API contracts only.
+  - Physical mixed-DPI multi-monitor hardware could not be tested on this single-panel `1920x1080` (`120 DPI`) Windows 11 laptop; mixed-DPI rejection is verified with mocked Win32 monitor snapshots.
   - Cancelling an `asyncio.Task` cannot interrupt a synchronous Win32/PyAutoGUI call already inside the worker thread; `Orchestrator` marks such interruptions uncertain and blocks any further dispatch.
   - Mean absolute pixel difference (`SCREEN_CHANGE_THRESHOLD`) can classify small localized UI edits as `minor` if total screen area changed is small.
-  - `pyautogui` initializes System-DPI awareness (`SetProcessDPIAware()`), whereas `mss` captures physical pixels; on mixed-DPI multi-monitor Windows 11 setups without explicit `MonitorGeometry`, `CoordinateMapper` rejects ambiguous mappings rather than clicking inaccurately.
   - `faster-whisper` requires downloading model weights (~145 MB for `base`) on first live transcription unless pre-cached.
-- **Future Improvements**:
-  1. Add an interactive opt-in full-agent CLI runner with operator confirmation prompt UI.
-  2. Add live per-monitor Windows DPI query (`GetDpiForMonitor`) into `MonitorGeometry` construction.
-  3. Add sensitive-window detection (password managers / UAC prompts) before screen submission.
+- **Next Verification / Improvements**:
+  1. Run Manual Tests A–E in [docs/LIVE_DEMO_GUIDE.md](docs/LIVE_DEMO_GUIDE.md) against a harmless Notepad window on your hardware.
+  2. Add user-curated domain lists for internal corporate apps via `PRIVACY_BLOCKED_APPS` / `PRIVACY_BLOCKED_TITLE_PATTERNS` as needed.
 
 ---
 
@@ -359,6 +373,9 @@ See [benchmarks/README.md](benchmarks/README.md) for measurement methodology and
 - [docs/PHASE_3_DESIGN.md](docs/PHASE_3_DESIGN.md) — Phase 3 `google-genai` multimodal client, `CommandBatch` schema, budget protection, and retry architecture.
 - [docs/PHASE_4_DESIGN.md](docs/PHASE_4_DESIGN.md) — Phase 4 safe PyAutoGUI execution, DPI coordinate mapping, emergency stop, and dry-run design.
 - [docs/PHASE_5_DESIGN.md](docs/PHASE_5_DESIGN.md) — Phase 5 four-loop concurrent orchestration, cross-loop events, queue policies, and cancellation semantics.
+- [docs/PHASE_6_DESIGN.md](docs/PHASE_6_DESIGN.md) — Phase 6 PrivacyGate, Win32 DPI/monitor discovery, and `--interactive` CLI design.
+- [docs/LIVE_DEMO_GUIDE.md](docs/LIVE_DEMO_GUIDE.md) — Step-by-step manual test procedures A–E and harmless Notepad demo workflow.
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — Windows 11 environment setup, VS Code config, testing, and troubleshooting.
 - [docs/SECURITY.md](docs/SECURITY.md) — Credential hygiene, privacy boundaries, and desktop safety gates.
+- [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md) — Phase 6 defense-in-depth security review and known limitations.
 - [AGENTS.md](AGENTS.md) — Engineering rules for future coding agent sessions.

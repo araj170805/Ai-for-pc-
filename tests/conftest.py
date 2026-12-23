@@ -58,6 +58,11 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         "EXECUTION_MAX_TYPE_LENGTH",
         "EXECUTION_EMERGENCY_HOTKEY",
         "ALLOWED_ACTIONS",
+        "PRIVACY_GATE_ENABLED",
+        "PRIVACY_FAIL_CLOSED",
+        "PRIVACY_BLOCKED_PROCESSES",
+        "PRIVACY_BLOCKED_APPS",
+        "PRIVACY_BLOCKED_TITLE_PATTERNS",
         "BENCHMARK_ENABLED",
     )
     for key in keys:
