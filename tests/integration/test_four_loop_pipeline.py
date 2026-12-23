@@ -9,7 +9,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from app.core.config import AppSettings
 from app.core.events import EventType
 from app.core.orchestrator import Orchestrator
@@ -30,9 +29,7 @@ class _ScriptedMSS:
 
     def grab(self, monitor: dict[str, int]) -> np.ndarray:
         self._step += 1
-        # First frame bright, subsequent frames identical (static) to verify zero flooding
-        val = 180 if self._step == 1 else 180
-        arr = np.full((monitor["height"], monitor["width"], 4), val, dtype=np.uint8)
+        arr = np.full((monitor["height"], monitor["width"], 4), 180, dtype=np.uint8)
         arr[:, :, 3] = 255
         return arr
 
@@ -86,7 +83,11 @@ class _MockSDKClient:
                 "usage_metadata": type(
                     "_U",
                     (),
-                    {"prompt_token_count": 100, "candidates_token_count": 20, "total_token_count": 120},
+                    {
+                        "prompt_token_count": 100,
+                        "candidates_token_count": 20,
+                        "total_token_count": 120,
+                    },
                 )(),
             },
         )()

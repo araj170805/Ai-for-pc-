@@ -8,7 +8,6 @@ import time
 from typing import Any
 
 import pytest
-
 from app.core.config import ActionType, AppSettings
 from app.core.events import ChangeLevel, EventType, ScreenFrame
 from app.core.orchestrator import Orchestrator

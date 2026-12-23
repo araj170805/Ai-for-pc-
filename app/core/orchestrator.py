@@ -148,9 +148,8 @@ class Orchestrator:
     @property
     def is_running(self) -> bool:
         """Return True while the orchestrator has active supervised loop tasks."""
-        return (
-            self.state.lifecycle_state == AgentLifecycleState.RUNNING
-            and any(not task.done() for task in self._tasks.values())
+        return self.state.lifecycle_state == AgentLifecycleState.RUNNING and any(
+            not task.done() for task in self._tasks.values()
         )
 
     @property
@@ -298,7 +297,10 @@ class Orchestrator:
             self._publish_event(
                 LoopName.EXECUTE,
                 EventType.SYSTEM_SHUTDOWN,
-                {"reason": self._shutdown_reason or "orchestrator_stop", "shutdown_ms": shutdown_ms},
+                {
+                    "reason": self._shutdown_reason or "orchestrator_stop",
+                    "shutdown_ms": shutdown_ms,
+                },
             )
 
             if self.state.lifecycle_state not in (
@@ -666,6 +668,11 @@ class Orchestrator:
                 raise
             finally:
                 self._execution_in_flight = False
+
+            if report.cancelled_count > 0:
+                self._execution_uncertain_in_flight = True
+                self.mouse_executor.emergency_release()
+                self.keyboard_executor.emergency_release()
 
             self._publish_event(
                 LoopName.EXECUTE,

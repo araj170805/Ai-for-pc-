@@ -88,9 +88,27 @@
 - **End-to-End `execute_command` Latency**: `avg=0.2169 ms`, `p50=0.1889 ms`, `p95=0.2913 ms`, `max=1.1987 ms`
 - **Real OS Automation Latency**: **NOT MEASURED** (mocked PyAutoGUI used)
 
+## Four-Loop Orchestrator Coordination Benchmark (`benchmarks/orchestrator_benchmark.py`)
+
+`benchmarks/orchestrator_benchmark.py` measures real `time.perf_counter_ns()` latencies for cross-loop event delivery (`AsyncEventBus`), `LatestInferenceQueue` coalescing, mocked four-loop cycle throughput (`frame -> instruction -> mocked Gemini -> mocked execution`), and shutdown/cancellation response (**zero live Gemini, microphone, or OS input calls**).
+
+### Command
+
+```powershell
+.venv\Scripts\python.exe benchmarks/orchestrator_benchmark.py --iterations 25
+```
+
+### Observed Measurements (2026-12-23, Windows 11, Mocked Engines, 25 Iterations)
+
+- **Event Bus Delivery (`AsyncEventBus` publish -> get)**: `avg=0.0029 ms`, `p50=0.0020 ms`, `p95=0.0066 ms`, `max=0.0169 ms`
+- **Inference Queue Processing (`LatestInferenceQueue` put -> get)**: `avg=0.0023 ms`, `p50=0.0018 ms`, `p95=0.0041 ms`, `max=0.0087 ms`
+- **Mocked Four-Loop Throughput**: `31.43 cycles/sec` (`25` actions executed)
+- **Shutdown & Cancellation Latency**: `0.5068 ms`
+- **Real Hardware Pipeline Latency**: **NOT MEASURED** (mocked capture/STT/Gemini/PyAutoGUI)
+
 ## Planned Benchmarks for Future Phases
 
 1. **Local Whisper Transcription Latency (`LISTEN` Hardware STT)**: End-of-speech to final transcript latency (ms) on real voice utterances for CPU (`int8`) vs CUDA (`float16`).
-2. **Full 4-Loop End-to-End Latency**: Combined `OBSERVE` + `LISTEN` + `INFER` + `EXECUTE` lifecycle latency inside `Orchestrator`.
+2. **Full Hardware 4-Loop End-to-End Latency**: Real capture + local STT + live Gemini + confirmation/dispatch under explicit operator opt-in.
 
 > **Engineering Rule**: Never commit synthetic, extrapolated, or fabricated hardware benchmark numbers. Every hardware metric must come from an executed `--mode hardware` run.

@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from app.core.config import ActionType, AppSettings
 from app.core.events import ChangeLevel, ScreenFrame
 from app.core.orchestrator import Orchestrator

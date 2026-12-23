@@ -4,8 +4,8 @@
 
 This document clearly distinguishes what is **IMPLEMENTED** in the current foundation versus what is **PLANNED** for upcoming milestones:
 
-- **IMPLEMENTED**: Configuration & secret validation (`app/core/config.py`), latest-frame-wins & bounded event buffers (`app/core/events.py`), shared async state / intent versioning / session budget limiter (`app/core/state.py`), orchestrator lifecycle & emergency stop (`app/core/orchestrator.py`), **Phase 1 local screen perception (`app/perception/screen.py`)**, **Phase 2 local voice perception (`app/perception/audio.py` + `app/perception/vad.py`)**, **Phase 3 budget-guarded Gemini intelligence (`app/intelligence/gemini.py` + `app/intelligence/commands.py`)**, **Phase 4 safe desktop execution (`app/execution/controller.py`, `coordinates.py`, `validator.py`, `mouse.py`, `keyboard.py`, `emergency.py`, `results.py`)**, secret-redacting logger & `perf_counter`/`perf_counter_ns` metrics (`app/monitoring/`).
-- **PLANNED**: Full 4-loop integration in `Orchestrator` (`_observe_loop`, `_listen_loop`, `_infer_loop`, `_execute_loop`).
+- **IMPLEMENTED**: Configuration & secret validation (`app/core/config.py`), latest-frame-wins & bounded event/inference/batch buffers (`app/core/events.py`), shared async state / intent versioning / session budget limiter (`app/core/state.py`), **Phase 5 full four-loop concurrent `Orchestrator` (`app/core/orchestrator.py`)**, **Phase 1 local screen perception (`app/perception/screen.py`)**, **Phase 2 local voice perception (`app/perception/audio.py` + `app/perception/vad.py`)**, **Phase 3 budget-guarded Gemini intelligence (`app/intelligence/gemini.py` + `app/intelligence/commands.py`)**, **Phase 4 safe desktop execution (`app/execution/controller.py`, `coordinates.py`, `validator.py`, `mouse.py`, `keyboard.py`, `emergency.py`, `results.py`)**, secret-redacting logger & `perf_counter`/`perf_counter_ns` metrics (`app/monitoring/`).
+- **PLANNED**: Live interactive full-agent confirmation UI, per-monitor live DPI query (`GetDpiForMonitor`), and sensitive-window capture suppression.
 
 ---
 
@@ -40,9 +40,9 @@ flowchart TD
 | Module | Status | Responsibility |
 | :--- | :--- | :--- |
 | `app/core/config.py` | IMPLEMENTED | Loads `.env`, enforces bounds, validates `AI_ENABLED` credentials, parses `ALLOWED_ACTIONS`, masks secrets. |
-| `app/core/events.py` | IMPLEMENTED | Defines `ScreenFrame`, `TranscriptEvent`, `LatestFrameBuffer` (latest-frame-wins), and bounded `AsyncEventBus`. |
-| `app/core/state.py` | IMPLEMENTED | Holds `SharedState` (`asyncio.Lock`), monotonic `intent_version`, `emergency_stop_event`, and `SessionBudgetLimiter`. |
-| `app/core/orchestrator.py` | IMPLEMENTED (skeleton) | Starts/stops the 4 async tasks, wires components, and executes `emergency_stop()`. |
+| `app/core/events.py` | IMPLEMENTED | Defines `ScreenFrame`, `TranscriptEvent`, `EventType`, `LatestFrameBuffer`, `LatestInferenceQueue` (cap=1 coalescing), `BoundedBatchQueue` (cap=4), and `AsyncEventBus` (cap=64). |
+| `app/core/state.py` | IMPLEMENTED | Holds `SharedState` (`asyncio.Lock`), `latest_screen_frame`, monotonic `intent_version`, `emergency_stop_event`, and `SessionBudgetLimiter`. |
+| `app/core/orchestrator.py` | IMPLEMENTED | Supervises all 4 concurrent loops (`OBSERVE`, `LISTEN`, `INFER`, `EXECUTE`), lifecycle (`start`, `stop`, `run`, `request_shutdown`), error isolation, stale pruning, and `emergency_stop()`. |
 | `app/perception/screen.py` | IMPLEMENTED | Captures Windows monitors via dedicated `mss.MSS()` worker, computes OpenCV grayscale diff & 3-tier change levels, publishes to `LatestFrameBuffer`. |
 | `app/perception/audio.py` & `vad.py` | IMPLEMENTED | Explicit mic activation, `sounddevice` capture into bounded `AudioFrameBuffer`, Silero ONNX/WebRTC VAD segmentation, lazy `faster-whisper` STT (CPU `int8` + CUDA fallback), transcript validation, and `IntentManager` updates. |
 | `app/intelligence/commands.py` | IMPLEMENTED | Strict Pydantic v2 `ComputerCommand` (`extra="forbid"`) and `CommandBatch` schemas. |
@@ -65,19 +65,19 @@ flowchart LR
         E["EXECUTE Loop (Guarded Queue)"]
     end
 
-    O -->|"put() overwrites stale frame"| LFB["LatestFrameBuffer (size 1)"]
-    L -->|"submit_instruction() bumps version"| SS["SharedState (intent_version)"]
-    LFB -->|"asyncio.Event wakeup"| I
-    SS -->|"intent_changed_event"| I
-    I -->|"bounded command_queue (max 8)"| E
+    O -->|"update_screen_frame()"| SS["SharedState (latest_screen_frame + intent_version)"]
+    L -->|"submit_instruction() bumps version"| SS
+    O -->|"LatestInferenceQueue (cap=1)"| I
+    L -->|"LatestInferenceQueue (priority)"| I
+    I -->|"BoundedBatchQueue (cap=4)"| E
     SS -->|"emergency_stop_event"| E
 ```
 
 ### Communication Between Loops
 
 - **No Shared Mutable Globals Without Synchronization**: `SharedState` guards mutations with `asyncio.Lock`, while `SessionBudgetLimiter` uses `threading.Lock` so preflight checks remain safe across async tasks or worker threads.
-- **Event-Driven Wakeups**: `LatestFrameBuffer` and `SharedState.intent_changed_event` use `asyncio.Event` rather than busy-wait polling sleeps.
-- **Bounded Command Queue**: `Orchestrator.command_queue` has `maxsize=8` to prevent unbounded backlog if execution pauses for confirmation.
+- **Event-Driven Wakeups**: `LatestFrameBuffer`, `LatestInferenceQueue`, `BoundedBatchQueue`, and `SharedState.intent_changed_event` use `asyncio.Event` rather than busy-wait polling sleeps.
+- **Bounded Command Batches**: `Orchestrator.batch_queue` uses `BoundedBatchQueue(maxsize=4)` with drop-oldest backpressure and stale-version pruning whenever `intent_version` advances.
 
 ---
 

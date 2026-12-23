@@ -49,6 +49,7 @@ SkyPilot AI is designed to observe a real Windows 11 desktop and eventually disp
 8. **PyAutoGUI Failsafe Mandatory**: `MouseExecutor` and `KeyboardExecutor` force `pyautogui.FAILSAFE = True` before every dispatch and refuse execution if failsafe is not enabled.
 9. **Action Confirmation Gate**: `REQUIRE_ACTION_CONFIRMATION` defaults to `true`, blocking unconfirmed actions unless explicit operator confirmation is supplied.
 10. **Safe Input Release**: `KeyboardExecutor` tracks modifier `keyDown` calls and releases them in reverse order inside `try ... finally`, and `emergency_release()` calls `mouseUp`/`keyUp` on any tracked held inputs.
+11. **Orchestrator Cross-Loop Safety**: `Orchestrator` (`app/core/orchestrator.py`) never treats on-screen text as executable instructions, prunes stale batches whenever `intent_version` increments, keeps `AI_ENABLED=false`, `AUDIO_ENABLED=false`, and `EXECUTION_ENABLED=false` by default, and blocks subsequent dispatch if `EXECUTE` is cancelled while a synchronous worker call is in flight.
 
 ---
 

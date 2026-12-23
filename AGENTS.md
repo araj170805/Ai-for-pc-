@@ -122,4 +122,6 @@ docs/              # ARCHITECTURE.md, DEVELOPMENT.md, SECURITY.md
 - **No Unrequested Screenshot Writes**: Never save screenshots to disk automatically during `ScreenObserver` operation or tests unless explicitly requested.
 - **No Display Setting Mutations**: Never alter Windows display resolution or DPI scaling settings programmatically.
 - **Git Hygiene**: Verify `git status` and `.gitignore` before committing; never commit `.env`, `.venv/`, or local model weights.
-- **Documentation Sync**: Keep `README.md`, `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, and `docs/SECURITY.md` aligned with actual implemented code and commands.
+- Keep `LatestInferenceQueue` (capacity 1, preserving `user_instruction` priority) and `BoundedBatchQueue` (capacity 4) bounded; never allow static screen refreshes to flood Gemini inference or stale commands to outlive an updated `intent_version`.
+- When `EXECUTE` is cancelled while a synchronous PyAutoGUI worker call may still be in flight, mark `execution_uncertain_in_flight` and refuse further dispatch rather than risking overlapping desktop input.
+- Keep `README.md`, `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, and `docs/SECURITY.md` aligned with actual implemented code and commands.

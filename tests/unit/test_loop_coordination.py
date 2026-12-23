@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-
 from app.core.config import ActionType, AppSettings
 from app.core.events import (
     BoundedBatchQueue,
@@ -14,7 +13,7 @@ from app.core.events import (
     LatestInferenceQueue,
 )
 from app.core.orchestrator import Orchestrator
-from app.intelligence.commands import CommandBatch, ComputerCommand, Coordinates
+from app.intelligence.commands import CommandBatch, ComputerCommand
 
 
 @pytest.mark.unit
@@ -75,6 +74,7 @@ async def test_prune_stale_batches_and_shutdown_event_emission() -> None:
     settings = AppSettings(_env_file=None)
     orchestrator = Orchestrator(settings=settings, enable_screen_loop=False)
 
+    await orchestrator.submit_instruction("Initial instruction")
     old_batch = CommandBatch(
         request_id="old",
         intent_version=1,

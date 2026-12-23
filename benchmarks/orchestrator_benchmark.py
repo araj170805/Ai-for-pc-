@@ -24,8 +24,6 @@ import time
 from datetime import UTC, datetime
 from typing import Any
 
-from PIL import Image
-
 from app.core.config import AppSettings
 from app.core.events import (
     AgentEvent,
@@ -40,6 +38,7 @@ from app.core.events import (
 from app.core.orchestrator import Orchestrator
 from app.execution.controller import ExecutionController
 from app.intelligence.gemini import GeminiClient
+from PIL import Image
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
@@ -127,8 +126,8 @@ async def run_benchmark(*, iterations: int) -> dict[str, object]:
         ai_enabled=True,
         gemini_api_key="AIzaSyOrchBenchmarkMockKey1234567890",
         gemini_model="mock-model",
-        ai_max_calls_per_minute=max(200, iterations + 10),
-        ai_max_calls_per_session=max(200, iterations + 10),
+        ai_max_calls_per_minute=min(120, max(60, iterations + 10)),
+        ai_max_calls_per_session=max(100, iterations + 10),
         ai_min_request_interval_seconds=0.0,
         execution_enabled=True,
         require_action_confirmation=False,
