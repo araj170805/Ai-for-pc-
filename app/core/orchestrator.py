@@ -131,9 +131,14 @@ class Orchestrator:
             logger=self.logger,
         )
         self.privacy_gate = privacy_gate or PrivacyGate(settings=settings)
+        if getattr(self.screen_observer, "_privacy_gate", None) is None:
+            self.screen_observer._privacy_gate = self.privacy_gate
+        if getattr(self.gemini_client, "_privacy_gate", None) is None:
+            self.gemini_client._privacy_gate = self.privacy_gate
         self.monitor_discovery = monitor_discovery
         self._baseline_topology: MonitorTopologySnapshot | None = None
         self._privacy_paused = False
+        self._privacy_verified_frame_id: int | None = None
 
         self.execution_controller = execution_controller or ExecutionController(
             settings=settings,
@@ -211,6 +216,7 @@ class Orchestrator:
         self._shutdown_reason = None
         self._execution_uncertain_in_flight = False
         self._privacy_paused = False
+        self._privacy_verified_frame_id = None
         if self.monitor_discovery is not None:
             self._baseline_topology = self.monitor_discovery.snapshot()
         else:
@@ -444,11 +450,12 @@ class Orchestrator:
         """Wait briefly for a newer non-blocked ScreenFrame and report visual change."""
         deadline = time.perf_counter() + max(0.05, timeout_seconds)
         latest = self.state.latest_screen_frame
-        if latest is not None and (
-            previous_frame_id is None or latest.frame_id > previous_frame_id
+        if (
+            latest is not None
+            and (previous_frame_id is None or latest.frame_id > previous_frame_id)
+            and (previous_image_hash is None or latest.image_hash != previous_image_hash)
         ):
-            if previous_image_hash is None or latest.image_hash != previous_image_hash:
-                return True, latest
+            return True, latest
 
         while time.perf_counter() < deadline and not self._stop_event.is_set():
             self.state.frame_updated_event.clear()
@@ -462,24 +469,36 @@ class Orchestrator:
             latest = self.state.latest_screen_frame
             if latest is None:
                 continue
-            if previous_frame_id is None or latest.frame_id > previous_frame_id:
-                if previous_image_hash is None or latest.image_hash != previous_image_hash:
-                    return True, latest
+            if (previous_frame_id is None or latest.frame_id > previous_frame_id) and (
+                previous_image_hash is None or latest.image_hash != previous_image_hash
+            ):
+                return True, latest
         return False, self.state.latest_screen_frame
 
     async def _handle_observed_frame(self, frame: ScreenFrame) -> None:
         if self._stop_event.is_set() or self.state.emergency_stop_event.is_set():
             return
 
+        if frame.privacy_checked and not frame.privacy_allowed:
+            self._check_privacy()
+            self.metrics.increment("privacy_frames_blocked")
+            self._privacy_verified_frame_id = None
+            await self.state.clear_screen_frame()
+            if self.state.active_intent is not None:
+                self._awaiting_first_frame_version = self.state.active_intent.version
+            return
+
         privacy = self._check_privacy()
         if not privacy.allowed:
             self.metrics.increment("privacy_frames_blocked")
+            self._privacy_verified_frame_id = None
             await self.state.clear_screen_frame()
             if self.state.active_intent is not None:
                 self._awaiting_first_frame_version = self.state.active_intent.version
             return
 
         if frame.change_level == ChangeLevel.SIGNIFICANT or self.state.latest_screen_frame is None:
+            self._privacy_verified_frame_id = frame.frame_id
             await self.state.update_screen_frame(frame)
             self._publish_event(
                 LoopName.OBSERVE,
@@ -609,9 +628,19 @@ class Orchestrator:
                 self.metrics.increment("ai_requests_blocked_stale_frame")
                 continue
 
+            if (frame.privacy_checked and not frame.privacy_allowed) or (
+                self._privacy_verified_frame_id != frame.frame_id
+            ):
+                self.metrics.increment("ai_requests_blocked_privacy")
+                self._privacy_verified_frame_id = None
+                await self.state.clear_screen_frame()
+                self._awaiting_first_frame_version = intent.version
+                continue
+
             privacy = self._check_privacy()
             if not privacy.allowed:
                 self.metrics.increment("ai_requests_blocked_privacy")
+                self._privacy_verified_frame_id = None
                 await self.state.clear_screen_frame()
                 self._awaiting_first_frame_version = intent.version
                 continue

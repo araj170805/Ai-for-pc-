@@ -60,6 +60,9 @@ class ScreenFrame:
     processing_latency_ms: float = 0.0
     change_level: ChangeLevel = ChangeLevel.SIGNIFICANT
     is_duplicate: bool = False
+    privacy_checked: bool = False
+    privacy_allowed: bool = True
+    privacy_reason: str = "not_evaluated"
 
     def age_ms(self, now: float | None = None, *, now_ns: int | None = None) -> float:
         """Return frame age in milliseconds relative to monotonic clock."""

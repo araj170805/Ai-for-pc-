@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
@@ -29,6 +29,9 @@ from app.intelligence.commands import (
 from app.intelligence.intent import IntentManager
 from app.monitoring.logger import redact_text
 from app.monitoring.metrics import MetricsCollector
+
+if TYPE_CHECKING:
+    from app.perception.privacy import PrivacyGate
 
 _SYSTEM_INSTRUCTION = (
     "You are SkyPilot AI's desktop planning module for Windows 11. "
@@ -330,6 +333,7 @@ class GeminiClient:
         client_factory: Callable[[str, float], Any] | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         jitter_fn: Callable[[float, float], float] | None = None,
+        privacy_gate: PrivacyGate | None = None,
     ) -> None:
         self.settings = settings
         self.budget_limiter = budget_limiter
@@ -339,6 +343,7 @@ class GeminiClient:
         self._client_factory = client_factory or _default_genai_client_factory
         self._sleep_fn = sleep_fn or asyncio.sleep
         self._jitter_fn = jitter_fn or random.uniform
+        self._privacy_gate = privacy_gate
 
         self._client: Any | None = None
         self._last_uploaded_signature: tuple[str, str, int] | None = None
@@ -459,6 +464,22 @@ class GeminiClient:
 
         if frame is None:
             raise MissingScreenshotError("Cannot run Gemini inference without a screen frame.")
+
+        if frame.privacy_checked and not frame.privacy_allowed:
+            if self.metrics:
+                self.metrics.increment("ai_requests_blocked_privacy")
+            raise GeminiInferenceBlockedError(
+                f"Refusing inference on privacy-blocked frame ({frame.privacy_reason})."
+            )
+
+        if self._privacy_gate is not None:
+            live_decision = self._privacy_gate.evaluate()
+            if not live_decision.allowed:
+                if self.metrics:
+                    self.metrics.increment("ai_requests_blocked_privacy")
+                raise GeminiInferenceBlockedError(
+                    f"Privacy gate blocked transmission before inference ({live_decision.reason})."
+                )
 
         if frame.is_expired(self.settings.frame_max_age_ms):
             if self.metrics:

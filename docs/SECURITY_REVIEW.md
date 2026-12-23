@@ -29,8 +29,8 @@ SkyPilot AI controls a live Windows 11 desktop and connects (when opted in) to a
 ### R2. Capture of Password Managers, Banking Portals, Auth Flows, and UAC Prompts
 - **Risk**: Sending desktop screenshots of vaults (`1Password`, `Bitwarden`, `KeePass`), sign-in dialogs, 2FA OTPs, banking pages, incognito tabs, or UAC secure desktops to Gemini.
 - **Mitigation**:
-  - `PrivacyGate` (`app/perception/privacy.py`) evaluates every captured frame in `_handle_observed_frame()` AND re-checks immediately before `gemini_client.infer_actions()` in `_infer_loop()`.
-  - Clears `SharedState.latest_screen_frame` immediately when blocked so prior/transition frames are not reused.
+  - `PrivacyGate` (`app/perception/privacy.py`) evaluates foreground Win32 window state **before and after** pixel capture inside `ScreenObserver._grab_and_process_on_worker()` and binds `privacy_checked`, `privacy_allowed`, and `privacy_reason` onto the immutable `ScreenFrame`. Blocked frames never encode image bytes or touch `_prev_gray_small`.
+  - `Orchestrator` binds `_privacy_verified_frame_id` in `_handle_observed_frame()`, clears `SharedState.latest_screen_frame` immediately when blocked, and **revalidates** live foreground privacy in `_infer_loop()` AND inside `GeminiClient.infer_actions()` immediately before API transmission (closing TOCTOU window-switch races).
   - Fails closed (`PRIVACY_FAIL_CLOSED=true`) if foreground identity is unavailable or `OpenInputDesktop` indicates UAC / lock screen (`secure_desktop`).
   - Redacts blocked window titles completely (`[REDACTED_WINDOW]`, `[REDACTED_SECURE_DESKTOP]`, `[REDACTED_UNKNOWN_WINDOW]`) — sensitive window titles are never written to logs.
 

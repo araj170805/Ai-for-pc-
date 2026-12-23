@@ -28,7 +28,11 @@ from app.core.events import (
 from app.core.orchestrator import Orchestrator
 from app.core.state import SessionBudgetLimiter, SharedState
 from app.execution.controller import ConfirmationCallback, ExecutionController
-from app.execution.coordinates import WindowsMonitorDiscovery
+from app.execution.coordinates import (
+    MonitorGeometry,
+    WindowsMonitorDiscovery,
+    build_topology_snapshot,
+)
 from app.execution.emergency import EmergencyStopController
 from app.intelligence.commands import CommandBatch, ComputerCommand, Coordinates, ScrollDirection
 from app.intelligence.gemini import GeminiClient
@@ -41,8 +45,9 @@ from app.perception.audio import (
     AudioTranscriptionError,
     list_input_devices,
 )
-from app.perception.privacy import PrivacyGate
+from app.perception.privacy import ForegroundWindowInfo, PrivacyGate
 from app.perception.screen import ScreenCaptureError, ScreenObserver
+from pydantic import SecretStr
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -115,6 +120,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--instruction",
         default=None,
         help="Optional initial instruction to submit once in --interactive mode.",
+    )
+    parser.add_argument(
+        "--demo-mock",
+        action="store_true",
+        help="Run offline Notepad 4-loop demonstration using mocked hardware/SDK (zero OS/API IO).",
     )
     parser.add_argument(
         "--activate-mic",
@@ -417,6 +427,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.execute_dry_run:
         return asyncio.run(_run_execute_dry_run(settings))
 
+    if args.demo_mock:
+        try:
+            return asyncio.run(run_mock_demo(settings, json_logs=args.json_logs))
+        except KeyboardInterrupt:
+            print("\nMocked demonstration interrupted by user; resources released.")
+            return 0
+
     if args.interactive:
         try:
             return asyncio.run(
@@ -491,11 +508,7 @@ def resolve_interactive_settings(
 
     ai_active = False
     if enable_ai:
-        key_val = (
-            base_settings.gemini_api_key.get_secret_value().strip()
-            if base_settings.gemini_api_key is not None
-            else ""
-        )
+        key_val = (base_settings.get_gemini_api_key_value() or "").strip()
         if not key_val or key_val.lower() in _PLACEHOLDER_VALUES:
             raise ConfigurationError(
                 "AI activation requested (--enable-ai), but GEMINI_API_KEY is missing or "
@@ -563,9 +576,7 @@ def build_interactive_confirmation_handler(
             if command.key is not None:
                 details.append(f"key={command.key!r}")
             if command.scroll_direction is not None and command.scroll_amount is not None:
-                details.append(
-                    f"scroll={command.scroll_direction.value}:{command.scroll_amount}"
-                )
+                details.append(f"scroll={command.scroll_direction.value}:{command.scroll_amount}")
             if command.wait_ms is not None:
                 details.append(f"wait_ms={command.wait_ms}")
             safe_reason = redact_text(command.reasoning_summary, secrets=secrets)
@@ -626,12 +637,13 @@ async def run_interactive_session(
 
     output_fn("=== SkyPilot AI Interactive Session (Safe Defaults Enforced) ===")
     output_fn(json.dumps(settings.safe_summary(), indent=2))
+    exec_label = "DRY-RUN" if dry_run else ("ENABLED" if settings.execution_enabled else "DISABLED")
     output_fn(
         "Engines -> "
         f"OBSERVE={'ENABLED' if screen_active else 'DISABLED'} | "
         f"LISTEN={'ENABLED' if settings.audio_enabled else 'DISABLED'} | "
         f"INFER={'ENABLED' if settings.ai_enabled else 'DISABLED'} | "
-        f"EXECUTE={'DRY-RUN' if dry_run else ('ENABLED' if settings.execution_enabled else 'DISABLED')} | "
+        f"EXECUTE={exec_label} | "
         f"PRIVACY_GATE={'ENABLED' if settings.privacy_gate_enabled else 'DISABLED'}"
     )
     output_fn(
@@ -665,6 +677,7 @@ async def run_interactive_session(
             metrics=orchestrator.metrics,
             frame_buffer=orchestrator.frame_buffer,
             mss_factory=mss_factory,
+            privacy_gate=orchestrator.privacy_gate,
         )
     if gemini_client_factory is not None and gemini_client is None:
         orchestrator.gemini_client = GeminiClient(
@@ -674,6 +687,7 @@ async def run_interactive_session(
             metrics=orchestrator.metrics,
             logger=logger,
             client_factory=gemini_client_factory,
+            privacy_gate=orchestrator.privacy_gate,
         )
     if pyautogui_factory is not None and execution_controller is None:
         orchestrator.execution_controller.mouse_executor._backend_factory = pyautogui_factory
@@ -704,9 +718,8 @@ async def run_interactive_session(
             elif event.event_type == EventType.PRIVACY_RESUMED.value:
                 output_fn(f"[PRIVACY] Resumed on safe window ({payload.get('label')}).")
             elif event.event_type == EventType.SPEECH_TRANSCRIBED.value:
-                output_fn(
-                    f"[LISTEN] Voice transcript accepted (intent_v={payload.get('intent_version')})."
-                )
+                intent_v = payload.get("intent_version")
+                output_fn(f"[LISTEN] Voice transcript accepted (intent_v={intent_v}).")
             elif event.event_type == EventType.INFERENCE_COMPLETED.value:
                 output_fn(
                     f"[INFER] batch intent_v={payload.get('intent_version')} "
@@ -783,6 +796,143 @@ async def run_interactive_session(
         f"outcome_verified={outcome_verified}"
     )
     return 0
+
+
+async def run_mock_demo(
+    base_settings: AppSettings,
+    *,
+    interactive_prompts: bool | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    output_fn: Callable[[str], None] = print,
+    json_logs: bool = False,
+) -> int:
+    """Run the 9-step Notepad demo offline using mocked Screen, Gemini, and PyAutoGUI."""
+    import numpy as np
+
+    visual_state = {"typed": False}
+
+    class _MockMSS:
+        def __init__(self) -> None:
+            self.monitors = [
+                {"left": 0, "top": 0, "width": 640, "height": 360},
+                {"left": 0, "top": 0, "width": 640, "height": 360},
+            ]
+
+        def grab(self, monitor: dict[str, int]) -> Any:
+            val = 225 if visual_state["typed"] else 45
+            arr = np.full((monitor["height"], monitor["width"], 4), val, dtype=np.uint8)
+            arr[:, :, 3] = 255
+            return arr
+
+        def close(self) -> None:
+            return None
+
+    class _MockGUI:
+        FAILSAFE = True
+        PAUSE = 0.0
+
+        def write(self, text: str) -> None:
+            visual_state["typed"] = True
+
+        def keyUp(self, key: str) -> None:
+            return None
+
+        def mouseUp(self, button: str = "left") -> None:
+            return None
+
+    class _MockUsage:
+        prompt_token_count = 64
+        candidates_token_count = 16
+        total_token_count = 80
+
+    class _MockResp:
+        def __init__(self, text: str) -> None:
+            self.text = text
+            self.usage_metadata = _MockUsage()
+
+    class _MockAioModels:
+        async def generate_content(self, **kwargs: Any) -> _MockResp:
+            payload = {
+                "status": "ready",
+                "explanation": "Type greeting into mocked Notepad.",
+                "commands": [
+                    {
+                        "action": ActionType.TYPE.value,
+                        "text": "Hello from SkyPilot",
+                        "confidence": 0.98,
+                        "reasoning_summary": "Type greeting into Notepad (offline mock).",
+                    }
+                ],
+            }
+            return _MockResp(json.dumps(payload))
+
+    class _MockSDK:
+        def __init__(self, api_key: str, timeout_seconds: float) -> None:
+            self.aio = type("_Aio", (), {"models": _MockAioModels()})()
+
+        def close(self) -> None:
+            return None
+
+    demo_settings = base_settings.model_copy(
+        update={
+            "gemini_api_key": SecretStr("AIzaMockDemoOnlyKey1234567890"),
+            "gemini_model": "gemini-mock-demo",
+            "ai_min_request_interval_seconds": 0.0,
+            "screen_capture_fps": 30,
+            "screen_change_threshold": 1.0,
+        }
+    )
+    mon = MonitorGeometry(
+        index=1,
+        left=0,
+        top=0,
+        width=640,
+        height=360,
+        dpi_scale=1.0,
+        dpi_x=96,
+        dpi_y=96,
+        is_primary=True,
+    )
+    topo_discovery = WindowsMonitorDiscovery(
+        probe_fn=lambda: build_topology_snapshot([mon], process_dpi_awareness=2)
+    )
+    privacy = PrivacyGate(
+        settings=demo_settings,
+        window_inspector=lambda: ForegroundWindowInfo(
+            is_available=True,
+            process_name="notepad.exe",
+            title="Untitled - Notepad",
+        ),
+    )
+
+    use_tty = interactive_prompts if interactive_prompts is not None else sys.stdin.isatty()
+    if input_fn is not None:
+        chosen_input = input_fn
+    elif use_tty:
+        output_fn(
+            "Running OFFLINE Mocked Notepad Demo (hints: answer 'y', 'y', 'ENABLE EXECUTION', 'y')."
+        )
+        chosen_input = input
+    else:
+        scripted = iter(["y", "y", "ENABLE EXECUTION", "y"])
+        chosen_input = lambda prompt: (output_fn(f"{prompt}[auto-mock]"), next(scripted))[1]  # noqa: E731
+
+    output_fn("=== SkyPilot AI Offline Mocked End-to-End Demo (Zero Real Hardware/API IO) ===")
+    return await run_interactive_session(
+        demo_settings,
+        enable_screen=True,
+        enable_ai=True,
+        enable_execution=True,
+        instruction="Open the existing Notepad window and type Hello from SkyPilot.",
+        json_logs=json_logs,
+        input_fn=chosen_input,
+        output_fn=output_fn,
+        mss_factory=_MockMSS,
+        gemini_client_factory=_MockSDK,
+        pyautogui_factory=_MockGUI,
+        privacy_gate=privacy,
+        monitor_discovery=topo_discovery,
+    )
 
 
 if __name__ == "__main__":

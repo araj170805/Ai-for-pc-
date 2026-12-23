@@ -7,7 +7,19 @@ This guide defines controlled manual test procedures for evaluating **SkyPilot A
 
 ---
 
-## Reproducible Harmless Notepad Workflow (Overview)
+## Offline Fallback Demonstration (`--demo-mock`, Zero API / Hardware Risk)
+
+If microphone access, physical hardware, or Gemini API quota is unavailable during evaluation, run the deterministic 9-step Notepad walkthrough offline using mocked Screen, Gemini SDK, and PyAutoGUI layers while preserving real interactive confirmation prompts (auto-scripted if run non-interactively):
+
+```powershell
+.venv\Scripts\python.exe main.py --demo-mock
+```
+
+This verifies safe startup (`AI_ENABLED=false` / `EXECUTION_ENABLED=false` default baseline), explicit capability opt-in prompts, PrivacyGate evaluation, `CommandBatch` proposal display, per-action confirmation, mocked Notepad typing, post-execution `ScreenObserver` change verification (`outcome_verified=True`), and clean shutdown without consuming API quota or touching OS inputs.
+
+---
+
+## Reproducible Harmless Notepad Workflow (Live Overview)
 
 The standard internship demonstration uses a benign pre-opened **Windows Notepad** window:
 

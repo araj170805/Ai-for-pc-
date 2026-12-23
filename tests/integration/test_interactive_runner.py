@@ -7,7 +7,11 @@ import asyncio
 import main as cli_main
 import pytest
 from app.core.config import ActionType, AppSettings, ConfigurationError
-from app.execution.coordinates import MonitorGeometry, WindowsMonitorDiscovery, build_topology_snapshot
+from app.execution.coordinates import (
+    MonitorGeometry,
+    WindowsMonitorDiscovery,
+    build_topology_snapshot,
+)
 from app.intelligence.commands import ComputerCommand, Coordinates
 from app.perception.privacy import ForegroundWindowInfo, PrivacyGate
 
@@ -136,3 +140,20 @@ async def test_interactive_runner_default_session_exits_cleanly_with_no_leaked_t
     assert "LISTEN=DISABLED" in joined
     assert "INFER=DISABLED" in joined
     assert "EXECUTE=DISABLED" in joined
+
+
+async def test_cli_demo_mock_runs_offline_notepad_fallback_end_to_end() -> None:
+    """Offline fallback --demo-mock runs the full Notepad demonstration cleanly."""
+    lines: list[str] = []
+    prompts = iter(["y", "y", "ENABLE EXECUTION", "y"])
+    code = await cli_main.run_mock_demo(
+        AppSettings(_env_file=None),
+        input_fn=lambda _: next(prompts),
+        output_fn=lines.append,
+    )
+    assert code == 0
+    combined = "\n".join(lines)
+    assert "AIzaMockDemoOnlyKey1234567890" not in combined
+    assert "[PROPOSED ACTION]" in combined
+    assert "[EXECUTE] executed=1" in combined
+    assert "outcome_verified=True" in combined

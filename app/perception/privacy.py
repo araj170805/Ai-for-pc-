@@ -271,9 +271,11 @@ class PrivacyGate:
         title_lower = info.title.strip().lower()
 
         for blocked_proc in self._blocked_processes:
-            if proc_lower == blocked_proc or (
-                blocked_proc.endswith(".exe") and proc_lower == blocked_proc
-            ) or (not blocked_proc.endswith(".exe") and blocked_proc in proc_lower):
+            if (
+                proc_lower == blocked_proc
+                or (blocked_proc.endswith(".exe") and proc_lower == blocked_proc)
+                or (not blocked_proc.endswith(".exe") and blocked_proc in proc_lower)
+            ):
                 self._is_paused = True
                 return PrivacyDecision(
                     allowed=False,

@@ -22,7 +22,7 @@ import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import cv2
 import numpy as np
@@ -30,6 +30,9 @@ import numpy as np
 from app.core.config import AppSettings
 from app.core.events import ChangeLevel, LatestFrameBuffer, ScreenFrame
 from app.monitoring.metrics import MetricsCollector
+
+if TYPE_CHECKING:
+    from app.perception.privacy import PrivacyGate
 
 _DEFAULT_DIFF_WIDTH = 320
 
@@ -134,6 +137,7 @@ class ScreenObserver:
         diff_max_width: int = _DEFAULT_DIFF_WIDTH,
         encode_published_frames: bool = True,
         encode_format: str = "jpeg",
+        privacy_gate: PrivacyGate | None = None,
     ) -> None:
         if encode_format not in ("jpeg", "png", "none"):
             raise ValueError("encode_format must be 'jpeg', 'png', or 'none'.")
@@ -145,6 +149,7 @@ class ScreenObserver:
         self._diff_max_width = diff_max_width
         self._encode_published_frames = encode_published_frames
         self._encode_format = encode_format
+        self._privacy_gate = privacy_gate
 
         self._executor: ThreadPoolExecutor | None = None
         self._sct: Any | None = None
@@ -327,6 +332,35 @@ class ScreenObserver:
         }
 
         capture_start_ns = time.perf_counter_ns()
+        privacy_checked = False
+        privacy_allowed = True
+        privacy_reason = "not_evaluated"
+        if self._privacy_gate is not None:
+            pre_decision = self._privacy_gate.evaluate()
+            privacy_checked = True
+            privacy_allowed = pre_decision.allowed
+            privacy_reason = pre_decision.reason
+            if not pre_decision.allowed:
+                capture_end_ns = time.perf_counter_ns()
+                return ScreenFrame(
+                    frame_id=self.next_frame_id(),
+                    captured_at_monotonic=capture_end_ns / 1_000_000_000.0,
+                    captured_at_ns=capture_end_ns,
+                    width=self._active_monitor.width,
+                    height=self._active_monitor.height,
+                    monitor_index=self._active_monitor.index,
+                    change_score=0.0,
+                    image_hash="",
+                    image_bytes=b"",
+                    capture_latency_ms=(capture_end_ns - capture_start_ns) / 1_000_000.0,
+                    processing_latency_ms=0.0,
+                    change_level=ChangeLevel.UNCHANGED,
+                    is_duplicate=False,
+                    privacy_checked=True,
+                    privacy_allowed=False,
+                    privacy_reason=pre_decision.reason,
+                )
+
         try:
             raw_shot = self._sct.grab(monitor_dict)
         except Exception as exc:
@@ -336,6 +370,31 @@ class ScreenObserver:
             ) from exc
         capture_end_ns = time.perf_counter_ns()
         capture_latency_ms = (capture_end_ns - capture_start_ns) / 1_000_000.0
+
+        if self._privacy_gate is not None:
+            post_decision = self._privacy_gate.evaluate()
+            privacy_checked = True
+            privacy_allowed = post_decision.allowed
+            privacy_reason = post_decision.reason
+            if not post_decision.allowed:
+                return ScreenFrame(
+                    frame_id=self.next_frame_id(),
+                    captured_at_monotonic=capture_end_ns / 1_000_000_000.0,
+                    captured_at_ns=capture_end_ns,
+                    width=self._active_monitor.width,
+                    height=self._active_monitor.height,
+                    monitor_index=self._active_monitor.index,
+                    change_score=0.0,
+                    image_hash="",
+                    image_bytes=b"",
+                    capture_latency_ms=capture_latency_ms,
+                    processing_latency_ms=0.0,
+                    change_level=ChangeLevel.UNCHANGED,
+                    is_duplicate=False,
+                    privacy_checked=True,
+                    privacy_allowed=False,
+                    privacy_reason=post_decision.reason,
+                )
 
         process_start_ns = time.perf_counter_ns()
         if raw_shot is None:
@@ -395,6 +454,9 @@ class ScreenObserver:
             processing_latency_ms=processing_latency_ms,
             change_level=change_level,
             is_duplicate=is_duplicate,
+            privacy_checked=privacy_checked,
+            privacy_allowed=privacy_allowed,
+            privacy_reason=privacy_reason,
         )
 
     def _record_frame_metrics(self, frame: ScreenFrame, *, published: bool, replaced: bool) -> None:

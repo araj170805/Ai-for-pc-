@@ -9,14 +9,15 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+import pytest
 from app.core.config import ActionType, AppSettings
-from app.core.events import EventType
+from app.core.events import ChangeLevel, EventType, ScreenFrame
 from app.core.orchestrator import Orchestrator
-from app.core.state import ActiveIntent, AgentLifecycleState, SessionBudgetLimiter, SharedState
+from app.core.state import ActiveIntent, SessionBudgetLimiter, SharedState
 from app.execution.controller import ExecutionController
-from app.intelligence.gemini import GeminiClient
+from app.intelligence.gemini import GeminiClient, GeminiInferenceBlockedError
+from app.intelligence.intent import IntentManager
 from app.monitoring.logger import SecretRedactingFilter
-from app.monitoring.metrics import MetricsCollector
 from app.perception.privacy import ForegroundWindowInfo, PrivacyGate
 from app.perception.screen import ScreenObserver
 
@@ -225,3 +226,101 @@ async def test_privacy_gate_blocks_sensitive_frames_from_gemini_and_resumes(
         assert EventType.PRIVACY_RESUMED.value in seen_events
     finally:
         await orchestrator.stop()
+
+
+async def test_privacy_bound_to_captured_frame_and_revalidated_before_gemini() -> None:
+    """PrivacyGate stamps captured frames and revalidates before Gemini transmission."""
+    settings = AppSettings(
+        _env_file=None,
+        ai_enabled=True,
+        gemini_api_key="AIzaMockValidKey1234567890",
+        gemini_model="gemini-2.5-flash",
+        ai_min_request_interval_seconds=0.0,
+    )
+    window_box = {
+        "info": ForegroundWindowInfo(
+            is_available=True,
+            process_name="1password.exe",
+            title="Vault",
+        )
+    }
+    gate = PrivacyGate(settings=settings, window_inspector=lambda: window_box["info"])
+    observer = ScreenObserver(settings=settings, mss_factory=_SequenceMSS, privacy_gate=gate)
+
+    try:
+        blocked_frame = await observer.capture_once(publish=True)
+        assert blocked_frame.privacy_checked is True
+        assert blocked_frame.privacy_allowed is False
+        assert blocked_frame.privacy_reason == "blocked_process"
+        assert blocked_frame.image_bytes == b""
+        assert observer.frame_buffer.dropped_frames == 0
+
+        # Window becomes safe during capture -> frame stamped allowed=True.
+        window_box["info"] = ForegroundWindowInfo(
+            is_available=True,
+            process_name="notepad.exe",
+            title="Notepad",
+        )
+        safe_frame = await observer.capture_once(publish=True)
+        assert safe_frame.privacy_checked is True
+        assert safe_frame.privacy_allowed is True
+
+        # Switch back to sensitive window AFTER frame capture (TOCTOU window switch).
+        window_box["info"] = ForegroundWindowInfo(
+            is_available=True,
+            process_name="bitwarden.exe",
+            title="Vault",
+        )
+
+        sdk_called = False
+
+        class _NeverSDK:
+            def __init__(self, api_key: str, timeout_seconds: float) -> None:
+                nonlocal sdk_called
+                sdk_called = True
+
+        limiter = SessionBudgetLimiter(
+            max_calls_per_minute=6,
+            max_calls_per_session=10,
+            min_request_interval_seconds=0.0,
+        )
+        state = SharedState(budget_limiter=limiter)
+        intent_mgr = IntentManager(state=state)
+        intent = await intent_mgr.submit_instruction("Type secret", source="cli")
+        client = GeminiClient(
+            settings=settings,
+            budget_limiter=limiter,
+            intent_manager=intent_mgr,
+            client_factory=_NeverSDK,
+            privacy_gate=gate,
+        )
+
+        # Must block pre-stamped blocked frame AND revalidated TOCTOU frame before SDK init.
+        with pytest.raises(GeminiInferenceBlockedError):
+            await client.infer_actions(frame=blocked_frame, intent=intent)
+
+        with pytest.raises(GeminiInferenceBlockedError):
+            await client.infer_actions(frame=safe_frame, intent=intent)
+
+        # Direct blocked frame without observer also rejected.
+        forged_blocked = ScreenFrame(
+            frame_id=99,
+            captured_at_monotonic=safe_frame.captured_at_monotonic,
+            width=640,
+            height=360,
+            monitor_index=1,
+            change_score=50.0,
+            image_hash="abc",
+            image_bytes=b"1234",
+            change_level=ChangeLevel.SIGNIFICANT,
+            privacy_checked=True,
+            privacy_allowed=False,
+            privacy_reason="blocked_title",
+        )
+        with pytest.raises(GeminiInferenceBlockedError):
+            await client.infer_actions(frame=forged_blocked, intent=intent)
+
+        assert isinstance(intent, ActiveIntent)
+        assert sdk_called is False
+    finally:
+        await observer.close()

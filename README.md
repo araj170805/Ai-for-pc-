@@ -1,10 +1,24 @@
 # SkyPilot AI
 
-**Real-time Multimodal Computer-Use AI Agent Foundation for Windows 11**
+**Safe, Local-First Multimodal Desktop AI Agent for Windows 11**
 
-SkyPilot AI is an asynchronous, safety-first Python engineering foundation for a desktop AI agent that observes the Windows 11 screen, listens to live voice instructions locally, reasons over desktop state with Google Gemini, and dispatches strictly validated mouse and keyboard actions.
+SkyPilot AI is an asynchronous Windows 11 computer-use agent engineered around **four concurrent `asyncio` loops** (`OBSERVE`, `LISTEN`, `INFER`, `EXECUTE`). It perceives desktop screen changes locally via MSS/OpenCV, transcribes voice commands locally via VAD + `faster-whisper`, reasons over compressed screenshots via budget-guarded Google Gemini, and executes only strictly validated, operator-confirmed mouse and keyboard actions.
 
-> **Current Milestone**: **Phases 1–6 (`OBSERVE`, `LISTEN`, `INFER`, `EXECUTE`, 4-Loop `Orchestrator`, Sensitive-Window `PrivacyGate`, Win32 DPI/Monitor Topology Validation, and Unified `--interactive` CLI)** are `IMPLEMENTED` and `TESTED` with mocked/offline QA. Live AI (`AI_ENABLED=false`), live microphone (`AUDIO_ENABLED=false`), and live OS execution (`EXECUTION_ENABLED=false`) remain disabled by default until explicitly enabled and confirmed by the operator.
+> **Current Status (Phases 0–7)**: All four engines, `Orchestrator` integration, fail-closed `PrivacyGate`, Win32 DPI/monitor geometry validation, `--interactive` CLI, and `--demo-mock` offline walkthrough are `IMPLEMENTED` and verified with offline QA (`pytest`, `ruff`). Live AI (`AI_ENABLED=false`), microphone (`AUDIO_ENABLED=false`), and desktop control (`EXECUTION_ENABLED=false`) remain disabled by default. Combined live 4-loop hardware+Gemini+OS execution is **NOT LIVE VERIFIED** until manually opted in via [docs/LIVE_DEMO_GUIDE.md](docs/LIVE_DEMO_GUIDE.md).
+
+### 60-Second Reviewer Walkthrough (Zero Cost, Zero OS Risk)
+
+```powershell
+# 1. Verify safe default configuration (secrets redacted, AI/mic/execution OFF)
+.venv\Scripts\python.exe main.py --check-config
+
+# 2. Run offline mocked 4-loop Notepad walkthrough (zero hardware, zero Gemini API cost)
+.venv\Scripts\python.exe main.py --demo-mock
+
+# 3. Run full automated QA suite & linter
+.venv\Scripts\python.exe -m pytest
+.venv\Scripts\python.exe -m ruff check .
+```
 
 ---
 
@@ -269,6 +283,9 @@ When ready to implement and run live capture, voice, Gemini, and desktop automat
 # Validate a sample desktop batch safely in dry-run mode (no OS mouse/keyboard IO)
 .venv\Scripts\python.exe main.py --execute-dry-run
 
+# Offline 9-step fallback demo (mocked screen + Gemini + PyAutoGUI; safe for evaluators)
+.venv\Scripts\python.exe main.py --demo-mock
+
 # Unified interactive runner (all engines disabled by default unless opted in & confirmed)
 .venv\Scripts\python.exe main.py --interactive
 .venv\Scripts\python.exe main.py --interactive --enable-screen --enable-ai --dry-run --instruction "Type Hello from SkyPilot into the open Notepad window."
@@ -340,21 +357,28 @@ See [benchmarks/README.md](benchmarks/README.md) for measurement methodology and
 
 ---
 
-## Security Considerations
+## Safety Architecture
 
-- `.env` is ignored by `.gitignore`; `.env.example` holds no secrets.
-- API keys are stored in `SecretStr` and scrubbed by `SecretRedactingFilter` across logs and configuration errors.
-- AI-generated shell execution and `eval`/`exec` are prohibited by schema (`ComputerCommand`).
-- Desktop automation is disabled by default (`EXECUTION_ENABLED=false`) and requires confirmation (`REQUIRE_ACTION_CONFIRMATION=true`).
-- Full details are documented in [docs/SECURITY.md](docs/SECURITY.md).
+SkyPilot AI isolates untrusted screen context and LLM outputs from Windows OS input behind six defensive layers:
+
+1. **Opt-In Defaults**: `AI_ENABLED=false`, `AUDIO_ENABLED=false`, `EXECUTION_ENABLED=false`, and `REQUIRE_ACTION_CONFIRMATION=true`. Enabling AI never enables desktop execution.
+2. **Capture-Bound Privacy Gate (`app/perception/privacy.py`)**: Checks foreground Win32 process/title and UAC secure desktops (`OpenInputDesktop`) before & after screen capture, stamps `ScreenFrame.privacy_checked`/`privacy_allowed`, revalidates immediately before Gemini transmission inside both `Orchestrator` and `GeminiClient`, fails closed (`PRIVACY_FAIL_CLOSED=true`), and never logs blocked window titles.
+3. **API Credit Protection (`SessionBudgetLimiter`)**: Atomically enforces per-minute caps, session caps, cooldown intervals, image resizing + JPEG compression, request deduplication, and zero retries on `AUTH`/`QUOTA_EXCEEDED` errors.
+4. **Intent Versioning & Stale Rejection (`IntentManager`)**: Speaking a new voice/CLI command increments `intent_version`, cancels in-flight inference, and rejects older queued batches or commands exceeding `MAX_COMMAND_AGE_MS`.
+5. **Pre-Execution Firewall & DPI Certainty (`ActionValidator` + `CoordinateMapper`)**: Enforces `ComputerCommand` (`extra="forbid"` — zero shell or `eval`/`exec`), explicit action/key allowlists, physical vs logical screen bounds, mixed-DPI and mid-flight monitor topology-change rejection (`WindowsMonitorDiscovery`), `pyautogui.FAILSAFE=True`, and single-worker sequential dispatch with `finally` modifier release.
+6. **Out-of-Band Emergency Stop (`EmergencyStopController`)**: Non-GUI Win32 emergency hotkey (`ctrl+alt+shift+escape`) + `Ctrl+C` halts queued commands immediately, releases held buttons/modifiers, and marks mid-flight worker cancellations as uncertain (`execution_uncertain_in_flight`) to block further dispatch.
+
+See [docs/SECURITY.md](docs/SECURITY.md) and [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md) for full details.
 
 ---
 
 ## Current Implementation Status, Limitations & Roadmap
 
-- **Current Status**: Phases 1–6 (`ScreenObserver`, `PrivacyGate`, `AudioObserver` + VAD + `faster-whisper`, `GeminiClient` + `CommandBatch` + budget protection, `ExecutionController` + `WindowsMonitorDiscovery` + `EmergencyStopController`, full 4-loop `Orchestrator`, and `--interactive` CLI with outcome verification) are `IMPLEMENTED` and `TESTED` with mocked/offline QA. Live AI, live microphone, and live desktop execution remain disabled by default.
+- **Current Status**: Phases 0–7 (`ScreenObserver`, `PrivacyGate`, `AudioObserver` + VAD + `faster-whisper`, `GeminiClient` + `CommandBatch` + budget protection, `ExecutionController` + `WindowsMonitorDiscovery` + `EmergencyStopController`, full 4-loop `Orchestrator`, `--interactive` CLI with post-execution outcome verification, and `--demo-mock` offline demo) are `IMPLEMENTED` and `TESTED` with mocked/offline QA.
+- **Verification Split**:
+  - **Verified Offline / Real Hardware Display Benchmark**: All unit/integration suites (with mocked mic/Gemini/PyAutoGUI), Ruff checks, Win32 foreground/monitor probing, and real MSS screen capture (`screen_benchmark.py --mode hardware`).
+  - **NOT LIVE VERIFIED**: Simultaneous end-to-end live microphone STT + live Gemini API call + live Windows desktop execution requires human opt-in per [docs/LIVE_DEMO_GUIDE.md](docs/LIVE_DEMO_GUIDE.md).
 - **Known Limitations**:
-  - Live four-loop end-to-end execution on a real desktop session (with real Gemini + microphone + PyAutoGUI enabled simultaneously) requires manual opt-in verification via [docs/LIVE_DEMO_GUIDE.md](docs/LIVE_DEMO_GUIDE.md); automated CI/pytest suites exercise mocked hardware/API contracts only.
   - Physical mixed-DPI multi-monitor hardware could not be tested on this single-panel `1920x1080` (`120 DPI`) Windows 11 laptop; mixed-DPI rejection is verified with mocked Win32 monitor snapshots.
   - Cancelling an `asyncio.Task` cannot interrupt a synchronous Win32/PyAutoGUI call already inside the worker thread; `Orchestrator` marks such interruptions uncertain and blocks any further dispatch.
   - Mean absolute pixel difference (`SCREEN_CHANGE_THRESHOLD`) can classify small localized UI edits as `minor` if total screen area changed is small.
