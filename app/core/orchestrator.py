@@ -217,6 +217,11 @@ class Orchestrator:
         self._execution_uncertain_in_flight = False
         self._privacy_paused = False
         self._privacy_verified_frame_id = None
+        if self.settings.execution_enabled and not self._dry_run_execution:
+            # Ensure PyAutoGUI initializes Win32 process DPI awareness before taking the
+            # baseline MonitorTopologySnapshot so awareness doesn't flip mid-session (0 -> 1).
+            with contextlib.suppress(Exception):
+                self.mouse_executor._ensure_backend()
         if self.monitor_discovery is not None:
             self._baseline_topology = self.monitor_discovery.snapshot()
         else:
@@ -498,6 +503,15 @@ class Orchestrator:
             return
 
         if frame.change_level == ChangeLevel.SIGNIFICANT or self.state.latest_screen_frame is None:
+            if (
+                self.monitor_discovery is not None
+                and self._baseline_topology is not None
+                and self._baseline_topology.process_dpi_awareness == 0
+            ):
+                # Refresh baseline once capture initializes Windows DPI awareness (0 -> 1/2).
+                refreshed = self.monitor_discovery.snapshot()
+                if refreshed.process_dpi_awareness > 0:
+                    self._baseline_topology = refreshed
             self._privacy_verified_frame_id = frame.frame_id
             await self.state.update_screen_frame(frame)
             self._publish_event(

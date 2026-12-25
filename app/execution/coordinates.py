@@ -326,7 +326,18 @@ class CoordinateMapper:
                 reason="uncertain_coordinate_mapping",
             )
 
-        target_w, target_h = monitor_geometry.effective_target_dimensions()
+        # When process_dpi_awareness >= 1 (e.g. after PyAutoGUI calls SetProcessDPIAware),
+        # Windows EnumDisplayMonitors & SetCursorPos operate in physical pixels directly.
+        if topology is not None and topology.process_dpi_awareness >= 1:
+            if monitor_geometry.dpi_x != monitor_geometry.dpi_y:
+                raise CoordinateMappingError(
+                    f"Anisotropic monitor DPI ({monitor_geometry.dpi_x} != "
+                    f"{monitor_geometry.dpi_y}); rejecting mapping.",
+                    reason="uncertain_coordinate_mapping",
+                )
+            target_w, target_h = monitor_geometry.width, monitor_geometry.height
+        else:
+            target_w, target_h = monitor_geometry.effective_target_dimensions()
         if target_w <= 0 or target_h <= 0:
             raise CoordinateMappingError(
                 "Resolved target display dimensions are non-positive.",

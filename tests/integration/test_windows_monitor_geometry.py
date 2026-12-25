@@ -18,7 +18,7 @@ from app.intelligence.commands import ComputerCommand, Coordinates
 
 
 def test_coordinate_mapper_handles_uniform_dpi_and_physical_scale() -> None:
-    """Uniform 125% DPI monitor maps physical screenshot coords into logical display space."""
+    """Uniform 125% DPI monitor maps physical PyAutoGUI (awareness>=1) and logical (0) space."""
     mon1 = MonitorGeometry(
         index=1,
         left=0,
@@ -33,21 +33,34 @@ def test_coordinate_mapper_handles_uniform_dpi_and_physical_scale() -> None:
         is_primary=True,
         device_name=r"\\.\DISPLAY1",
     )
-    snap = build_topology_snapshot([mon1], process_dpi_awareness=1)
-    assert snap.is_mixed_dpi is False
+    aware_snap = build_topology_snapshot([mon1], process_dpi_awareness=1)
+    assert aware_snap.is_mixed_dpi is False
 
     mapper = CoordinateMapper()
-    mapped = mapper.map_coordinates(
+    mapped_aware = mapper.map_coordinates(
         x=960,
         y=540,
         screen_dimensions=(1920, 1080),
         monitor_geometry=mon1,
-        topology=snap,
-        previous_topology=snap,
+        topology=aware_snap,
+        previous_topology=aware_snap,
     )
-    assert mapped.x == 768
-    assert mapped.y == 432
-    assert mapped.scale_x == pytest.approx(0.8)
+    assert mapped_aware.x == 960
+    assert mapped_aware.y == 540
+    assert mapped_aware.scale_x == pytest.approx(1.0)
+
+    unaware_snap = build_topology_snapshot([mon1], process_dpi_awareness=0)
+    mapped_unaware = mapper.map_coordinates(
+        x=960,
+        y=540,
+        screen_dimensions=(1920, 1080),
+        monitor_geometry=mon1,
+        topology=unaware_snap,
+        previous_topology=unaware_snap,
+    )
+    assert mapped_unaware.x == 768
+    assert mapped_unaware.y == 432
+    assert mapped_unaware.scale_x == pytest.approx(0.8)
 
 
 def test_coordinate_mapper_rejects_mixed_dpi_and_topology_change() -> None:

@@ -43,7 +43,9 @@ from app.perception.audio import (
     AudioCaptureError,
     AudioObserver,
     AudioTranscriptionError,
+    _default_input_stream_factory,
     list_input_devices,
+    resolve_input_device,
 )
 from app.perception.privacy import ForegroundWindowInfo, PrivacyGate
 from app.perception.screen import ScreenCaptureError, ScreenObserver
@@ -80,6 +82,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--listen-demo",
         action="store_true",
         help="Run local AudioObserver live demo (prompts for explicit mic activation).",
+    )
+    parser.add_argument(
+        "--listen-diagnostic",
+        action="store_true",
+        help="Run read-only live audio/VAD telemetry diagnostic (45s default; no AI/execution).",
     )
     parser.add_argument(
         "--execute-dry-run",
@@ -296,6 +303,24 @@ async def _run_listen_demo(
         flush=True,
     )
     try:
+        # Warm up Whisper and VAD before opening the timed capture stream so model load
+        # time never counts against --duration.
+        await observer.transcriber.initialize()
+        observer.vad._ensure_runner()
+        active_dev = await observer.initialize()
+        first_frame = await observer.audio_buffer.get(timeout=2.0)
+        if first_frame is None:
+            raise AudioCaptureError(
+                f"Microphone stream '{active_dev.name}' opened but produced no audio blocks."
+            )
+        await observer.process_frame(first_frame, on_transcript=_on_transcript)
+        print(
+            f"MICROPHONE ACTIVE — SPEAK NOW "
+            f"(device=[{active_dev.index}] {active_dev.name}, "
+            f"capture_sr={observer._capture_sample_rate}Hz, "
+            f"process_sr={settings.audio_sample_rate}Hz)",
+            flush=True,
+        )
         stats = await observer.run(
             duration_seconds=duration_seconds,
             on_transcript=_on_transcript,
@@ -303,15 +328,268 @@ async def _run_listen_demo(
     except (AudioCaptureError, AudioTranscriptionError) as exc:
         print(f"Voice perception error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        await observer.close()
 
     print(
         "\nListen summary: "
-        f"mic_status={observer.microphone_status}, "
+        f"stream_was_active={observer._stream_activated_during_run}, "
+        f"mic_status_after_close={observer.microphone_status}, "
         f"blocks={stats.blocks_captured}, dropped={stats.blocks_dropped}, "
         f"segments={stats.segments_detected}, noise_discarded={stats.segments_discarded_noise}, "
         f"accepted={stats.transcripts_accepted}, rejected={stats.transcripts_rejected}, "
         f"duplicate={stats.transcripts_duplicate}, "
+        f"avg_cap={stats.avg_capture_latency_ms:.2f}ms, "
+        f"avg_vad={stats.avg_processing_latency_ms:.2f}ms, "
         f"avg_stt={stats.avg_transcription_latency_ms:.1f}ms",
+        flush=True,
+    )
+    return 0
+
+
+async def _run_listen_diagnostic(
+    settings: AppSettings,
+    *,
+    duration_seconds: float | None,
+    explicit_opt_in: bool,
+    observer: AudioObserver | None = None,
+    startup_timeout_seconds: float = 30.0,
+    first_frame_timeout_seconds: float = 3.0,
+    output_fn: Callable[[str], None] = print,
+) -> int:
+    """Run read-only 45-second audio, resampling, and VAD diagnostic without Gemini/OS IO."""
+    if not settings.audio_enabled and not explicit_opt_in:
+        if not sys.stdin.isatty():
+            print(
+                "Microphone activation denied: AUDIO_ENABLED=false and no explicit opt-in "
+                "(--activate-mic) provided in non-interactive mode.",
+                file=sys.stderr,
+            )
+            return 2
+        answer = input(
+            "SkyPilot AI wants to activate your local microphone for --listen-diagnostic "
+            "(in-memory only; no audio saved, no Gemini, no desktop execution). Proceed? [y/N]: "
+        )
+        if answer.strip().lower() not in ("y", "yes"):
+            output_fn("Audio diagnostic cancelled by user.")
+            return 0
+        explicit_opt_in = True
+
+    safe_settings = settings.model_copy(update={"ai_enabled": False, "execution_enabled": False})
+    effective_duration = 45.0 if duration_seconds is None else duration_seconds
+    if observer is None:
+        budget_limiter = SessionBudgetLimiter(
+            max_calls_per_minute=safe_settings.ai_max_calls_per_minute,
+            max_calls_per_session=safe_settings.ai_max_calls_per_session,
+            min_request_interval_seconds=safe_settings.ai_min_request_interval_seconds,
+        )
+        shared_state = SharedState(budget_limiter=budget_limiter)
+        intent_manager = IntentManager(state=shared_state)
+        event_bus = AsyncEventBus(maxsize=64)
+        metrics = MetricsCollector(enabled=True)
+        observer = AudioObserver(
+            settings=safe_settings,
+            intent_manager=intent_manager,
+            event_bus=event_bus,
+            metrics=metrics,
+            allow_activation=explicit_opt_in,
+        )
+
+    startup_t0 = time.perf_counter()
+
+    def _log_step(msg: str) -> None:
+        wall = time.strftime("%H:%M:%S")
+        delta_ms = (time.perf_counter() - startup_t0) * 1000.0
+        output_fn(f"[{wall} +{delta_ms:7.1f}ms] {msg}")
+
+    def _on_transcript(event: TranscriptEvent) -> None:
+        output_fn(
+            f"[transcript intent_v={event.intent_version}] "
+            f"lang={event.language or 'unknown'} | seg={event.segment_duration_ms:.0f}ms | "
+            f"stt={event.transcription_latency_ms:.1f}ms | text={event.text!r}"
+        )
+
+    output_fn(
+        f"Preparing audio diagnostic (model={safe_settings.whisper_model}, "
+        f"device={safe_settings.whisper_device.value}, vad={safe_settings.vad_backend.value}, "
+        f"vad_threshold={safe_settings.vad_threshold}, ai_enabled=False, execution_enabled=False)"
+    )
+    done_event = asyncio.Event()
+    reporter_task: asyncio.Task[None] | None = None
+    try:
+        _log_step("START Whisper initialization")
+        try:
+            dev_name, compute = await asyncio.wait_for(
+                observer.transcriber.initialize(),
+                timeout=startup_timeout_seconds,
+            )
+        except TimeoutError as exc:
+            raise AudioTranscriptionError(
+                f"Whisper initialization timed out after {startup_timeout_seconds:.1f}s."
+            ) from exc
+        _log_step(f"DONE  Whisper initialization (runtime={dev_name}/{compute})")
+
+        _log_step("START Whisper warmup")
+        try:
+            warm_ms = await asyncio.wait_for(
+                observer.transcriber.warmup(),
+                timeout=startup_timeout_seconds,
+            )
+        except TimeoutError as exc:
+            raise AudioTranscriptionError(
+                f"Whisper warmup timed out after {startup_timeout_seconds:.1f}s."
+            ) from exc
+        _log_step(f"DONE  Whisper warmup ({warm_ms:.1f}ms)")
+
+        _log_step("START Silero VAD initialization")
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(observer.vad._ensure_runner),
+                timeout=startup_timeout_seconds,
+            )
+        except TimeoutError as exc:
+            raise AudioCaptureError(
+                f"VAD initialization timed out after {startup_timeout_seconds:.1f}s."
+            ) from exc
+        _log_step(f"DONE  Silero VAD initialization (backend={observer.vad.backend_name})")
+
+        _log_step(f"START Audio device resolution (requested={safe_settings.audio_device_id!r})")
+        if (
+            observer._stream_factory is _default_input_stream_factory
+            or observer._sounddevice_module is not None
+        ):
+            resolved_dev = await asyncio.wait_for(
+                asyncio.to_thread(
+                    resolve_input_device,
+                    safe_settings.audio_device_id,
+                    sounddevice_module=observer._sounddevice_module,
+                ),
+                timeout=startup_timeout_seconds,
+            )
+            _log_step(f"DONE  Audio device resolution ([{resolved_dev.index}] {resolved_dev.name})")
+        else:
+            _log_step("DONE  Audio device resolution (injected test stream factory)")
+
+        _log_step("START PortAudio stream opening")
+        try:
+            active_dev = await asyncio.wait_for(
+                observer.initialize(),
+                timeout=startup_timeout_seconds,
+            )
+        except TimeoutError as exc:
+            raise AudioCaptureError(
+                f"PortAudio stream opening timed out after {startup_timeout_seconds:.1f}s."
+            ) from exc
+        _log_step(
+            f"DONE  PortAudio stream opening (device=[{active_dev.index}] {active_dev.name}, "
+            f"capture_sr={observer._capture_sample_rate}Hz)"
+        )
+
+        _log_step(
+            f"START Waiting for first AudioFrame (timeout={first_frame_timeout_seconds:.1f}s)"
+        )
+        try:
+            first_frame = await asyncio.wait_for(
+                observer.audio_buffer.get(timeout=first_frame_timeout_seconds),
+                timeout=first_frame_timeout_seconds + 0.5,
+            )
+        except TimeoutError:
+            first_frame = None
+        if first_frame is None:
+            raise AudioCaptureError(
+                f"Microphone stream '{active_dev.name}' opened but delivered no audio blocks "
+                f"within {first_frame_timeout_seconds:.1f}s."
+            )
+        _log_step(
+            f"DONE  First AudioFrame arrived (frame_id={first_frame.frame_id}, "
+            f"samples={first_frame.samples.shape[0]}@{first_frame.sample_rate}Hz)"
+        )
+
+        await observer.process_frame(first_frame, on_transcript=_on_transcript)
+        started_ns = time.perf_counter_ns()
+        output_fn(
+            f"MICROPHONE ACTIVE — SPEAK NOW "
+            f"(device=[{active_dev.index}] {active_dev.name}, "
+            f"capture_sr={observer._capture_sample_rate}Hz, "
+            f"process_sr={safe_settings.audio_sample_rate}Hz, "
+            f"window={effective_duration:.0f}s)"
+        )
+
+        async def _periodic_reporter() -> None:
+            while not done_event.is_set():
+                try:
+                    await asyncio.wait_for(done_event.wait(), timeout=5.0)
+                    break
+                except TimeoutError:
+                    elapsed_s = (time.perf_counter_ns() - started_ns) / 1_000_000_000.0
+                    diag_snap = observer.get_diagnostic_summary()
+                    output_fn(
+                        f"[diag t={elapsed_s:4.1f}s] blocks={diag_snap.blocks_captured} "
+                        f"drops={diag_snap.blocks_dropped} "
+                        f"raw_rms_max={diag_snap.raw_rms_max:.6f} "
+                        f"raw_peak_max={diag_snap.raw_peak_max:.6f} "
+                        f"proc_rms_max={diag_snap.processed_rms_max:.6f} "
+                        f"proc_peak_max={diag_snap.processed_peak_max:.6f} "
+                        f"max_vad={diag_snap.max_vad_probability:.3f} "
+                        f"speech_blocks={diag_snap.speech_blocks} "
+                        f"non_finite={diag_snap.non_finite_samples} "
+                        f"clip={diag_snap.clipped_samples}"
+                    )
+
+        reporter_task = asyncio.create_task(_periodic_reporter(), name="audio-diag-reporter")
+        stats = await observer.run(
+            duration_seconds=effective_duration,
+            on_transcript=_on_transcript,
+        )
+        diag = observer.get_diagnostic_summary()
+    except (AudioCaptureError, AudioTranscriptionError) as exc:
+        _log_step(f"ERROR Audio diagnostic aborted: {exc}")
+        print(f"Audio diagnostic error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        done_event.set()
+        if reporter_task is not None and not reporter_task.done():
+            reporter_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reporter_task
+        await asyncio.shield(observer.close())
+
+    print("\n=== Audio Diagnostic Summary (In-Memory Only, AI=OFF, EXECUTE=OFF) ===", flush=True)
+    print(
+        json.dumps(
+            {
+                "device_name": diag.device_name,
+                "capture_sample_rate": diag.capture_sample_rate,
+                "process_sample_rate": diag.process_sample_rate,
+                "stream_activated_during_run": diag.stream_activated_during_run,
+                "post_close_mic_status": diag.post_close_mic_status,
+                "non_silent_audio_detected": diag.non_silent_audio_detected,
+                "blocks_captured": diag.blocks_captured,
+                "blocks_dropped": diag.blocks_dropped,
+                "raw_rms_avg": round(diag.raw_rms_avg, 6),
+                "raw_rms_max": round(diag.raw_rms_max, 6),
+                "raw_peak_max": round(diag.raw_peak_max, 6),
+                "processed_rms_avg": round(diag.processed_rms_avg, 6),
+                "processed_rms_max": round(diag.processed_rms_max, 6),
+                "processed_peak_max": round(diag.processed_peak_max, 6),
+                "max_vad_probability": round(diag.max_vad_probability, 4),
+                "vad_threshold": diag.vad_threshold,
+                "speech_blocks": diag.speech_blocks,
+                "vad_blocks_evaluated": diag.vad_blocks_evaluated,
+                "non_finite_samples": diag.non_finite_samples,
+                "clipped_samples": diag.clipped_samples,
+                "segments_detected": stats.segments_detected,
+                "segments_discarded_noise": stats.segments_discarded_noise,
+                "transcripts_accepted": stats.transcripts_accepted,
+                "transcripts_rejected": stats.transcripts_rejected,
+                "avg_capture_latency_ms": round(stats.avg_capture_latency_ms, 3),
+                "avg_vad_latency_ms": round(stats.avg_processing_latency_ms, 3),
+                "avg_stt_latency_ms": round(stats.avg_transcription_latency_ms, 2),
+                "diagnosis_code": diag.diagnosis_code,
+                "diagnosis_detail": diag.diagnosis_detail,
+            },
+            indent=2,
+        ),
         flush=True,
     )
     return 0
@@ -422,6 +700,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         except KeyboardInterrupt:
             print("\nVoice perception demo interrupted by user; microphone disabled.")
+            return 0
+
+    if args.listen_diagnostic:
+        try:
+            return asyncio.run(
+                _run_listen_diagnostic(
+                    settings,
+                    duration_seconds=args.duration,
+                    explicit_opt_in=args.activate_mic,
+                )
+            )
+        except KeyboardInterrupt:
+            print("\nAudio diagnostic interrupted by user; microphone disabled.")
             return 0
 
     if args.execute_dry_run:

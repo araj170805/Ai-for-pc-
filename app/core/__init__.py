@@ -1,5 +1,9 @@
 """Core orchestration, configuration, state, and event primitives."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from app.core.config import (
     ActionType,
     AppEnv,
@@ -22,13 +26,25 @@ from app.core.events import (
     ScreenFrame,
     TranscriptEvent,
 )
-from app.core.orchestrator import Orchestrator
 from app.core.state import (
     ActiveIntent,
     AgentLifecycleState,
     SessionBudgetLimiter,
     SharedState,
 )
+
+if TYPE_CHECKING:
+    from app.core.orchestrator import Orchestrator
+
+
+def __getattr__(name: str) -> object:
+    """Lazily expose Orchestrator to avoid circular imports with app.execution."""
+    if name == "Orchestrator":
+        from app.core.orchestrator import Orchestrator
+
+        return Orchestrator
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "ActionType",
