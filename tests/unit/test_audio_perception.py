@@ -796,3 +796,151 @@ async def test_bounded_segment_normalization_and_language_passthrough(
     await trans_fr.transcribe_segment(seg)
     assert captured_calls[-1]["language"] == "fr"
     await trans_fr.close()
+
+
+@pytest.mark.unit
+async def test_audio_observer_drains_buffer_and_flushes_pending_speech_on_stop_event() -> None:
+    """Stopping capture via stop_event must drain buffered blocks and flush active speech."""
+    import asyncio
+
+    settings = AppSettings(
+        _env_file=None,
+        audio_enabled=True,
+        audio_sample_rate=16000,
+        audio_block_duration_ms=32,
+        vad_pre_roll_ms=0,
+        vad_post_roll_ms=0,
+        vad_min_speech_duration_ms=250,  # 8 blocks = 256 ms
+        vad_silence_duration_ms=600,  # 19 blocks = 608 ms
+    )
+    from app.perception.vad import VoiceActivityDetector
+
+    speech_block = np.full((512, 1), 0.7, dtype=np.float32)
+    short_tail = np.zeros((512, 1), dtype=np.float32)
+    # 9 speech blocks (288ms >= 250ms) + 2 silence blocks (64ms < 600ms) -> stays in_speech
+    blocks = [speech_block] * 9 + [short_tail] * 2
+
+    class _DeferredStream(_FakeStream):
+        def __init__(self, cb: Any) -> None:
+            super().__init__()
+            self._cb = cb
+
+        def emit_all(self) -> None:
+            for b in blocks:
+                self._cb(b, b.shape[0], None, None)
+
+    holder: list[_DeferredStream] = []
+
+    def _sf(**kw: Any) -> _DeferredStream:
+        st = _DeferredStream(kw["callback"])
+        holder.append(st)
+        return st
+
+    observer = AudioObserver(
+        settings=settings,
+        vad=VoiceActivityDetector(
+            settings=settings,
+            prob_fn=lambda a, sr: 0.75 if float(np.max(np.abs(a))) > 0.3 else 0.05,
+        ),
+        transcriber=SpeechTranscriber(
+            settings=settings,
+            model_factory=lambda *a: _FakeWhisperModel("Type Hello from SkyPilot"),
+            cuda_detector=lambda: False,
+        ),
+        stream_factory=_sf,
+    )
+    stop_ev = asyncio.Event()
+    transcripts: list[str] = []
+
+    async def _driver() -> None:
+        while not observer.is_active:
+            await asyncio.sleep(0.01)
+        # Emit all blocks then signal capture stop + wake before 600ms trailing silence arrives
+        holder[0].emit_all()
+        stop_ev.set()
+        observer.audio_buffer.wake()
+
+    driver_task = asyncio.create_task(_driver())
+    stats = await observer.run(
+        stop_event=stop_ev, on_transcript=lambda e: transcripts.append(e.text)
+    )
+    await driver_task
+
+    assert stats.blocks_captured == 11
+    assert stats.segments_detected == 1
+    assert stats.transcripts_accepted == 1
+    assert transcripts == ["Type Hello from SkyPilot"]
+
+
+@pytest.mark.unit
+async def test_audio_suppresses_punctuation_duplicates_low_confidence_and_init_errors() -> None:
+    """Suppress punctuation-variant duplicates, marginal low-confidence speech, and init fail."""
+    from app.perception.vad import VoiceActivityDetector
+
+    settings = AppSettings(_env_file=None, audio_enabled=True, whisper_language="en")
+    limiter = SessionBudgetLimiter(
+        max_calls_per_minute=6,
+        max_calls_per_session=50,
+        min_request_interval_seconds=2.0,
+    )
+    state = SharedState(budget_limiter=limiter)
+    intent_mgr = IntentManager(state=state)
+
+    # 1. Borderline low-confidence transcript & low language confidence rejected
+    assert validate_transcript_result(
+        TranscriptResult("maybe hello", "en", 0.15, -0.3, 0.1, 10.0)
+    ) == (False, "low_language_confidence")
+    assert validate_transcript_result(
+        TranscriptResult("unclear words", "en", 0.8, -1.4, 0.6, 10.0)
+    ) == (False, "low_confidence_borderline_speech")
+
+    # 2. Punctuation-variant duplicate ("Open Notepad" vs "Open Notepad.") suppressed cleanly
+    script = iter(["Open Notepad", "Open Notepad.", "Type Hello, from SkyPilot!"])
+
+    class _SeqModel:
+        def transcribe(self, audio: np.ndarray, **kwargs: Any) -> tuple[list[_FakeWhisperSeg], Any]:
+            del audio, kwargs
+            return [_FakeWhisperSeg(text=next(script))], _FakeWhisperInfo()
+
+    obs = AudioObserver(
+        settings=settings,
+        intent_manager=intent_mgr,
+        vad=VoiceActivityDetector(settings=settings, prob_fn=lambda a, sr: 0.9),
+        transcriber=SpeechTranscriber(
+            settings=settings,
+            model_factory=lambda *a: _SeqModel(),
+            cuda_detector=lambda: False,
+        ),
+    )
+    seg = SpeechSegment(
+        segment_id=1,
+        audio=np.ones((1600,), dtype=np.float32) * 0.5,
+        sample_rate=16000,
+        started_at_ns=0,
+        ended_at_ns=100_000_000,
+        duration_ms=100.0,
+        speech_duration_ms=100.0,
+        speech_ratio=1.0,
+    )
+    ev1 = await obs._handle_segment(seg)
+    ev2 = await obs._handle_segment(seg)
+    ev3 = await obs._handle_segment(seg)
+
+    assert ev1 is not None and ev1.intent_version == 1
+    assert ev2 is None
+    assert ev3 is not None and ev3.intent_version == 2
+    assert obs.get_stats().transcripts_duplicate == 1
+    await obs.transcriber.close()
+
+    # 3. Whisper initialization failure surfaces AudioTranscriptionError cleanly
+    def _broken_factory(*args: Any) -> Any:
+        raise OSError("corrupt model weights")
+
+    bad_transcriber = SpeechTranscriber(
+        settings=settings,
+        model_factory=_broken_factory,
+        cuda_detector=lambda: False,
+    )
+    with pytest.raises(AudioTranscriptionError, match="Failed to initialize Whisper model"):
+        await bad_transcriber.initialize()
+    await bad_transcriber.close()

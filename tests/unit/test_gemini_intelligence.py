@@ -552,3 +552,32 @@ async def test_instruction_change_during_inference_marks_batch_stale(
             CommandBatch(intent_version=1, status=BatchStatus.READY, commands=[]),
             current_intent_version=2,
         )
+
+
+@pytest.mark.unit
+def test_gemini_response_schema_omits_unsupported_additional_properties() -> None:
+    """Wire Schema omits additional_properties while local Pydantic still forbids extras."""
+    client = GeminiClient(
+        settings=_ai_settings(),
+        budget_limiter=SessionBudgetLimiter(
+            max_calls_per_minute=6,
+            max_calls_per_session=10,
+            min_request_interval_seconds=0.0,
+        ),
+    )
+    wire_schema = client._build_response_schema()
+    dumped = wire_schema.model_dump(exclude_none=True)
+
+    def _has_key(node: object, target: str) -> bool:
+        if isinstance(node, dict):
+            if target in node:
+                return True
+            return any(_has_key(v, target) for v in node.values())
+        if isinstance(node, list):
+            return any(_has_key(item, target) for item in node)
+        return False
+
+    assert _has_key(dumped, "additional_properties") is False
+    assert _has_key(dumped, "additionalProperties") is False
+    assert "status" in dumped["properties"]
+    assert "commands" in dumped["properties"]

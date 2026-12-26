@@ -544,3 +544,212 @@ async def test_mouse_executor_rejects_disabled_failsafe_and_untrusted_bounds() -
             screen_dimensions=(1920, 1080),
         )
     mouse.close()
+
+
+@pytest.mark.unit
+def test_injected_emergency_controller_wires_executors_and_releases_inputs() -> None:
+    """Injected EmergencyStopController must attach executors so hotkey triggers release IO."""
+    fake_gui = _FakePyAutoGUI()
+    ext_emergency = EmergencyStopController()
+    controller = ExecutionController(
+        settings=_live_test_settings(),
+        backend_factory=lambda: fake_gui,
+        emergency_controller=ext_emergency,
+    )
+    try:
+        controller.mouse_executor._active_buttons.add("left")
+        controller.keyboard_executor._active_modifiers.add("ctrl")
+
+        ext_emergency.trigger_sync("operator_hotkey")
+        assert controller.mouse_executor.active_buttons == frozenset()
+        assert controller.keyboard_executor.active_modifiers == frozenset()
+        assert ("mouseUp", "left") in fake_gui.events
+        assert ("keyUp", "ctrl") in fake_gui.events
+    finally:
+        controller.close()
+
+
+@pytest.mark.unit
+async def test_confirmation_timeout_stale_privacy_and_duplicate_id_guards() -> None:
+    """Confirmation must bind safely, timeout to denial, re-check privacy/intent, block dup."""
+    from app.execution.results import ExecutionLifecycleState
+    from app.perception.privacy import ForegroundWindowInfo, PrivacyGate
+
+    fake_gui = _FakePyAutoGUI()
+    limiter = SessionBudgetLimiter(
+        max_calls_per_minute=6,
+        max_calls_per_session=50,
+        min_request_interval_seconds=0.0,
+    )
+    state = SharedState(budget_limiter=limiter)
+    intent_mgr = IntentManager(state=state)
+    await intent_mgr.submit_instruction("Click safely")
+
+    # 1. Confirmation timeout defaults to denial (REJECTED, confirmation_timeout)
+    async def _slow_confirm(cmd: ComputerCommand) -> bool:
+        del cmd
+        await asyncio.sleep(0.25)
+        return True
+
+    timeout_ctrl = ExecutionController(
+        settings=_live_test_settings(require_action_confirmation=True),
+        intent_manager=intent_mgr,
+        confirmation_handler=_slow_confirm,
+        confirmation_timeout_seconds=0.03,
+        backend_factory=lambda: fake_gui,
+    )
+    try:
+        cmd = ComputerCommand(
+            action=ActionType.CLICK,
+            coordinates=Coordinates(x=10, y=10),
+            reasoning_summary="Slow confirm",
+            intent_version=1,
+        )
+        res_timeout = await timeout_ctrl.execute_command(
+            cmd,
+            current_intent_version=1,
+            screen_dimensions=(1920, 1080),
+            command_id="cmd-timeout-1",
+        )
+        assert res_timeout.status == ExecutionStatus.REJECTED
+        assert res_timeout.error_description == "confirmation_timeout"
+        assert res_timeout.lifecycle_state == ExecutionLifecycleState.REJECTED
+        assert fake_gui.events == []
+    finally:
+        timeout_ctrl.close()
+
+    # 2. If sensitive app activates during confirm, post-confirm PrivacyGate blocks
+    fg = {"info": ForegroundWindowInfo(is_available=True, process_name="notepad.exe", title="Pad")}
+    gate = PrivacyGate(
+        settings=_live_test_settings(),
+        window_inspector=lambda: fg["info"],
+    )
+
+    async def _switch_during_confirm(cmd: ComputerCommand) -> bool:
+        del cmd
+        fg["info"] = ForegroundWindowInfo(
+            is_available=True,
+            process_name="1password.exe",
+            title="Vault",
+        )
+        return True
+
+    priv_ctrl = ExecutionController(
+        settings=_live_test_settings(require_action_confirmation=True),
+        intent_manager=intent_mgr,
+        confirmation_handler=_switch_during_confirm,
+        privacy_gate=gate,
+        backend_factory=lambda: fake_gui,
+    )
+    try:
+        cmd2 = ComputerCommand(
+            action=ActionType.CLICK,
+            coordinates=Coordinates(x=20, y=20),
+            reasoning_summary="Privacy flip during confirm",
+            intent_version=1,
+        )
+        res_priv = await priv_ctrl.execute_command(
+            cmd2,
+            current_intent_version=1,
+            screen_dimensions=(1920, 1080),
+            command_id="cmd-priv-1",
+        )
+        assert res_priv.status == ExecutionStatus.REJECTED
+        assert res_priv.error_category == "privacy_gate"
+        assert fake_gui.events == []
+
+        # Restore safe window, run once, then verify duplicate command_id is rejected
+        fg["info"] = ForegroundWindowInfo(
+            is_available=True, process_name="notepad.exe", title="Pad"
+        )
+        res_ok = await priv_ctrl.execute_command(
+            cmd2,
+            current_intent_version=1,
+            screen_dimensions=(1920, 1080),
+            confirmed=True,
+            command_id="cmd-dedup-1",
+        )
+        assert res_ok.status == ExecutionStatus.EXECUTED
+        res_dup = await priv_ctrl.execute_command(
+            cmd2,
+            current_intent_version=1,
+            screen_dimensions=(1920, 1080),
+            confirmed=True,
+            command_id="cmd-dedup-1",
+        )
+        assert res_dup.status == ExecutionStatus.REJECTED
+        assert res_dup.error_description == "duplicate_command_id"
+    finally:
+        priv_ctrl.close()
+
+
+@pytest.mark.unit
+async def test_partial_batch_execution_and_worker_in_flight_uncertain_state() -> None:
+    """Multi-command batch interrupted mid-worker marks partial_execution and UNCERTAIN."""
+    from app.execution.results import ExecutionLifecycleState
+
+    worker_started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    gui_events: list[str] = []
+
+    class _TwoStepGui:
+        FAILSAFE = True
+        PAUSE = 0.0
+
+        def click(self, x: int | None = None, y: int | None = None, button: str = "left") -> None:
+            gui_events.append(f"click:{x},{y},{button}")
+
+        def write(self, text: str) -> None:
+            loop.call_soon_threadsafe(worker_started.set)
+            time.sleep(0.25)
+            gui_events.append(f"write_len:{len(text)}")
+
+        def mouseUp(self, button: str = "left") -> None:
+            gui_events.append(f"mouseUp:{button}")
+
+        def keyUp(self, key: str) -> None:
+            gui_events.append(f"keyUp:{key}")
+
+    ctrl = ExecutionController(
+        settings=_live_test_settings(),
+        backend_factory=lambda: _TwoStepGui(),
+    )
+    batch = CommandBatch(
+        intent_version=1,
+        commands=[
+            ComputerCommand(
+                action=ActionType.CLICK,
+                coordinates=Coordinates(x=50, y=50),
+                reasoning_summary="Click first",
+                intent_version=1,
+            ),
+            ComputerCommand(
+                action=ActionType.TYPE,
+                text="hello",
+                reasoning_summary="Type second",
+                intent_version=1,
+            ),
+        ],
+    )
+    task = asyncio.create_task(
+        ctrl.execute_batch(
+            batch,
+            current_intent_version=1,
+            screen_dimensions=(1920, 1080),
+        )
+    )
+    await asyncio.wait_for(worker_started.wait(), timeout=1.0)
+    await asyncio.sleep(0.02)
+    task.cancel()
+    report = await task
+
+    assert report.executed_count == 1
+    assert report.uncertain_count == 1
+    assert report.partial_execution is True
+    assert report.stopped_early is True
+    assert report.results[1].lifecycle_state == ExecutionLifecycleState.UNCERTAIN
+    assert report.results[1].worker_completed is False
+    assert gui_events[0] == "click:50,50,left"
+
+    ctrl.close()
+    assert ctrl.worker_completed is True

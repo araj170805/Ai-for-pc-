@@ -17,6 +17,21 @@ class ExecutionStatus(StrEnum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     STALE = "stale"
+    UNCERTAIN = "uncertain"
+
+
+class ExecutionLifecycleState(StrEnum):
+    """Fine-grained per-command execution state machine transitions."""
+
+    PROPOSED = "PROPOSED"
+    AWAITING_CONFIRMATION = "AWAITING_CONFIRMATION"
+    APPROVED = "APPROVED"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    REJECTED = "REJECTED"
+    CANCELLED = "CANCELLED"
+    FAILED = "FAILED"
+    UNCERTAIN = "UNCERTAIN"
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +51,10 @@ class ExecutionResult:
     mapped_y: int | None = None
     validation_latency_ms: float = 0.0
     dispatch_latency_ms: float = 0.0
+    lifecycle_state: ExecutionLifecycleState = ExecutionLifecycleState.COMPLETED
+    confirmed: bool | None = None
+    worker_completed: bool | None = None
+    confirmation_token: str | None = None
 
     @property
     def execution_duration_ms(self) -> float:
@@ -80,5 +99,25 @@ class BatchExecutionReport:
 
     @property
     def cancelled_count(self) -> int:
-        """Number of commands cancelled mid-flight or via emergency stop."""
+        """Number of commands cancelled cleanly prior to worker dispatch."""
         return sum(1 for r in self.results if r.status == ExecutionStatus.CANCELLED)
+
+    @property
+    def uncertain_count(self) -> int:
+        """Number of commands cancelled while worker thread dispatch may still be in flight."""
+        return sum(1 for r in self.results if r.status == ExecutionStatus.UNCERTAIN)
+
+    @property
+    def partial_execution(self) -> bool:
+        """Return True if part of the batch executed before stopping/failing/cancelling."""
+        return self.executed_count > 0 and (
+            self.stopped_early
+            or (
+                self.rejected_count
+                + self.failed_count
+                + self.stale_count
+                + self.cancelled_count
+                + self.uncertain_count
+            )
+            > 0
+        )

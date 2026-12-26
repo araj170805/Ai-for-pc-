@@ -50,8 +50,8 @@ flowchart TD
 | `app/intelligence/intent.py` | IMPLEMENTED | Updates `intent_version` on new instructions and checks whether prior versions are superseded. |
 | `app/intelligence/gemini.py` | IMPLEMENTED | Lazy `google-genai` (`3.12.0`) client, `prepare_screen_frame_for_api`, atomic `SessionBudgetLimiter` reservation, duplicate suppression, bounded transient retries with jitter, mid-flight stale rejection, and `usage_metadata` extraction (verified with mocked SDK). |
 | `app/execution/validator.py` & `coordinates.py` | IMPLEMENTED | Independent 8-gate safety firewall (`EXECUTION_ENABLED`, emergency stop, allowlist, intent version, command age, key/text validation, DPI/bounds certainty, confirmation) + `WindowsMonitorDiscovery` (`EnumDisplayMonitors`/`GetDpiForMonitor`) & mixed-DPI/topology-change rejection. |
-| `app/execution/controller.py`, `mouse.py`, `keyboard.py`, `emergency.py`, `results.py` | IMPLEMENTED | Sequential `ThreadPoolExecutor(max_workers=1)` PyAutoGUI (`FAILSAFE=True`) dispatch, guaranteed modifier/button `finally` release, dry-run mode, `ExecutionResult` reporting, and non-GUI Win32 emergency hotkey monitor. |
-| `app/monitoring/logger.py` / `metrics.py` | IMPLEMENTED | Secret-redacting formatter/filter, JSON logging, `perf_counter` stage latency tracking, real event counters. |
+| `app/execution/controller.py`, `mouse.py`, `keyboard.py`, `emergency.py`, `results.py` | IMPLEMENTED | Sequential `ThreadPoolExecutor(max_workers=1)` PyAutoGUI (`FAILSAFE=True`) dispatch, explicit `ExecutionLifecycleState` transitions (`PROPOSED` through `COMPLETED`/`CANCELLED`/`UNCERTAIN`), single-use confirmation binding with timeout/cancellation, live `PrivacyGate` re-check before every dispatch, `partial_execution` tracking, guaranteed modifier/button release, worker-executor `shutdown(wait=True)` prior to `STOPPED`, and Win32 emergency hotkey monitor triggering `EMERGENCY_STOPPED`. |
+| `app/monitoring/logger.py`, `metrics.py`, `audit.py` | IMPLEMENTED | Secret-redacting formatter/filter, JSON logging, `perf_counter` stage latency tracking, real event counters, and non-blocking rotating JSONL `AuditLogger` (`artifacts/skypilot_audit.jsonl`, secrets/typed text/raw media redacted). |
 
 ---
 
@@ -166,11 +166,13 @@ Every new voice instruction increments `SharedState.intent_version` monotonicall
 - `command.intent_version != current_intent_version` (`stale_intent_version`)
 - `(now - command.created_at_monotonic) * 1000 > MAX_COMMAND_AGE_MS` (`command_expired`)
 
-### Cancellation & Emergency Stop Strategy
-Calling `Orchestrator.stop()` sets `_stop_event`, wakes waiting events, cancels all four task handles, and awaits `asyncio.gather(..., return_exceptions=True)`. Calling `Orchestrator.emergency_stop(reason)` additionally:
-1. Sets `SharedState.emergency_stop_event` and transitions lifecycle to `EMERGENCY_STOPPED`.
-2. Calls `MouseExecutor.emergency_release()` and `KeyboardExecutor.emergency_release()`.
-3. Clears `LatestFrameBuffer` and cancels all loops.
+### Cancellation, Worker Completion & Emergency Stop Separation
+- **`Orchestrator.stop()`**: Transitions to `STOPPING`, marks `ExecutionController` as shutting down, sets `_stop_event` and `_listen_stop_event` (draining/flushing any pending active voice segment on explicit `stop_audio_capture()`), cancels remaining tasks, awaits `_close_subsystems()` (which runs `ExecutionController.close()` -> `_worker_executor.shutdown(wait=True)` so no synchronous worker thread continues after `STOPPED`), and closes `AuditLogger`.
+- **Confirmation Cancellation vs. In-Flight Worker (`UNCERTAIN`)**: Cancelling while awaiting confirmation cleanly records `ExecutionStatus.CANCELLED` (`worker_completed=True`, `uncertain=False`), whereas cancelling mid-worker (`mouse_executor`/`keyboard_executor`) releases held inputs immediately and latches `ExecutionStatus.UNCERTAIN` (`execution_uncertain_in_flight=True`).
+- **Emergency Stop**: Calling `Orchestrator.emergency_stop(reason)` or pressing `EXECUTION_EMERGENCY_HOTKEY` (`EmergencyStopController.trigger_sync()`) immediately sets `emergency_stop_event`, releases held mouse buttons/modifiers, wakes/stops all loops via callback, and records terminal `AgentLifecycleState.EMERGENCY_STOPPED` (distinct from `STOPPED`).
+
+### Terminal Session Budget Exhaustion Latch
+Once `SessionBudgetLimiter.session_calls >= max_calls_per_session` (for example `AI_MAX_CALLS_PER_SESSION=1` after a transient `503` failure with `AI_MAX_RETRIES=0`), `Orchestrator._latch_inference_budget_exhausted()` clears `inference_queue`, emits one `EventType.INFERENCE_BUDGET_EXHAUSTED` event and one warning, parks `_infer_loop` cleanly at `_stop_event.wait()`, blocks any subsequent voice intents or screen updates from triggering extra inference calls, and exposes `inference_failure_reason` in `snapshot_metrics()` / `Interactive summary`. Starting a new `Orchestrator` session allocates a fresh `SessionBudgetLimiter`.
 
 ---
 

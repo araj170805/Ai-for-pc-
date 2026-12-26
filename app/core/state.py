@@ -71,6 +71,17 @@ class SessionBudgetLimiter:
         with self._lock:
             return self._session_calls
 
+    @property
+    def max_calls_per_session(self) -> int:
+        """Configured maximum Gemini requests permitted in this session."""
+        return self._max_calls_per_session
+
+    @property
+    def is_session_budget_exhausted(self) -> bool:
+        """Return True once the session request cap has been reached."""
+        with self._lock:
+            return self._session_calls >= self._max_calls_per_session
+
     def remaining_session_calls(self) -> int:
         """Remaining allowed calls before hitting the session budget cap."""
         with self._lock:

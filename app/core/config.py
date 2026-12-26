@@ -295,6 +295,12 @@ class AppSettings(BaseSettings):
         le=500,
         validation_alias="EXECUTION_MAX_TYPE_LENGTH",
     )
+    confirmation_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        le=300.0,
+        validation_alias="CONFIRMATION_TIMEOUT_SECONDS",
+    )
     execution_emergency_hotkey: str = Field(
         default="ctrl+alt+shift+escape",
         min_length=1,
@@ -329,8 +335,26 @@ class AppSettings(BaseSettings):
         validation_alias="PRIVACY_BLOCKED_TITLE_PATTERNS",
     )
 
-    # Benchmarking
+    # Benchmarking & audit logging
     benchmark_enabled: bool = Field(default=True, validation_alias="BENCHMARK_ENABLED")
+    audit_logging_enabled: bool = Field(default=True, validation_alias="AUDIT_LOGGING_ENABLED")
+    audit_log_path: str = Field(
+        default="artifacts/skypilot_audit.jsonl",
+        min_length=1,
+        validation_alias="AUDIT_LOG_PATH",
+    )
+    audit_log_max_bytes: int = Field(
+        default=1_048_576,
+        ge=4096,
+        le=50_000_000,
+        validation_alias="AUDIT_LOG_MAX_BYTES",
+    )
+    audit_log_backup_count: int = Field(
+        default=3,
+        ge=1,
+        le=20,
+        validation_alias="AUDIT_LOG_BACKUP_COUNT",
+    )
 
     @field_validator("log_level", mode="before")
     @classmethod
@@ -481,6 +505,7 @@ class AppSettings(BaseSettings):
             "max_command_age_ms": self.max_command_age_ms,
             "execution_pause_seconds": self.execution_pause_seconds,
             "execution_max_type_length": self.execution_max_type_length,
+            "confirmation_timeout_seconds": self.confirmation_timeout_seconds,
             "execution_emergency_hotkey": self.execution_emergency_hotkey,
             "privacy_gate_enabled": self.privacy_gate_enabled,
             "privacy_fail_closed": self.privacy_fail_closed,
@@ -510,6 +535,8 @@ class AppSettings(BaseSettings):
             "vad_silence_duration_ms": self.vad_silence_duration_ms,
             "vad_max_segment_duration_ms": self.vad_max_segment_duration_ms,
             "benchmark_enabled": self.benchmark_enabled,
+            "audit_logging_enabled": self.audit_logging_enabled,
+            "audit_log_path": self.audit_log_path,
         }
 
 

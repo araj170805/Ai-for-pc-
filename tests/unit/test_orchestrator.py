@@ -326,3 +326,348 @@ async def test_execute_cancellation_while_worker_in_flight_marks_uncertain_and_r
 
     await orchestrator.stop()
     assert orchestrator.state.lifecycle_state == AgentLifecycleState.STOPPED
+
+
+@pytest.mark.unit
+async def test_session_budget_exhaustion_after_503_is_terminal_without_warning_spam(
+    caplog: Any,
+    sample_png_bytes: bytes,
+) -> None:
+    """503 on 1/1 budget terminates session inference once, blocks new intents, resets cleanly."""
+    import json
+    import logging
+
+    from app.perception.privacy import ForegroundWindowInfo, PrivacyGate
+
+    settings = AppSettings(
+        _env_file=None,
+        ai_enabled=True,
+        gemini_api_key="AIzaSyBudget503TestSecret1234567890",
+        gemini_model="gemini-budget-test",
+        ai_max_calls_per_session=1,
+        ai_max_retries=0,
+        ai_min_request_interval_seconds=0.0,
+        frame_max_age_ms=5000,
+    )
+
+    class _Overload503Error(RuntimeError):
+        code = 503
+
+    def _make_frame(fid: int, img_hash: str) -> ScreenFrame:
+        return ScreenFrame(
+            frame_id=fid,
+            captured_at_monotonic=time.perf_counter(),
+            captured_at_ns=time.perf_counter_ns(),
+            width=640,
+            height=360,
+            monitor_index=1,
+            change_score=10.0,
+            image_hash=img_hash,
+            image_bytes=sample_png_bytes,
+            change_level=ChangeLevel.SIGNIFICANT,
+            privacy_checked=True,
+            privacy_allowed=True,
+            privacy_reason="safe",
+        )
+
+    sdk_calls_session1 = 0
+
+    class _SDK503:
+        def __init__(self, api_key: str, timeout_seconds: float) -> None:
+            del api_key, timeout_seconds
+            self.aio = type("_Aio", (), {"models": self})()
+
+        async def generate_content(self, **kwargs: Any) -> Any:
+            nonlocal sdk_calls_session1
+            del kwargs
+            sdk_calls_session1 += 1
+            raise _Overload503Error("503 UNAVAILABLE: temporary overload")
+
+        def close(self) -> None:
+            return None
+
+    logger = logging.getLogger("test.orchestrator.budget503")
+    caplog.set_level(logging.WARNING, logger="test.orchestrator.budget503")
+
+    orch = Orchestrator(
+        settings=settings,
+        logger=logger,
+        enable_screen_loop=False,
+        privacy_gate=PrivacyGate(
+            settings=settings,
+            window_inspector=lambda: ForegroundWindowInfo(
+                is_available=True,
+                process_name="notepad.exe",
+                title="Untitled - Notepad",
+            ),
+        ),
+    )
+    orch.gemini_client = GeminiClient(
+        settings=settings,
+        budget_limiter=orch.budget_limiter,
+        intent_manager=orch.intent_manager,
+        metrics=orch.metrics,
+        logger=logger,
+        client_factory=_SDK503,
+        privacy_gate=orch.privacy_gate,
+    )
+
+    await orch.start()
+    try:
+        await orch._handle_observed_frame(_make_frame(1, "hash-1"))
+        await orch.submit_instruction("Type Hello 1", source="voice")
+        await asyncio.sleep(0.08)
+
+        assert sdk_calls_session1 == 1
+        assert orch.budget_limiter.is_session_budget_exhausted is True
+        assert orch.inference_budget_exhausted is True
+
+        # Subsequent voice intents and screen updates must NOT call Gemini or spam warnings.
+        await orch._handle_observed_frame(_make_frame(2, "hash-2"))
+        await orch.submit_instruction("Type Hello 2", source="voice")
+        await orch._handle_observed_frame(_make_frame(3, "hash-3"))
+        await orch.submit_instruction("Type Hello 3", source="voice")
+        await asyncio.sleep(0.08)
+
+        assert sdk_calls_session1 == 1
+        assert orch.state.intent_version == 3
+        assert orch.inference_queue.qsize() == 0
+        assert orch.metrics.get_counter("ai_session_budget_exhausted") == 1
+        assert orch.metrics.get_counter("ai_requests_blocked_budget") == 0
+
+        summary = orch.snapshot_metrics()
+        assert summary["inference_budget_exhausted"] is True
+        assert summary["inference_stop_reason"] == "session_budget_exhausted"
+        assert summary["session_calls"] == 1
+        assert summary["session_budget_limit"] == 1
+        assert summary["inference_failure_reason"] is not None
+        assert "503" in summary["inference_failure_reason"]
+
+        exhausted_warnings = [
+            rec.getMessage()
+            for rec in caplog.records
+            if "budget exhausted" in rec.getMessage().lower()
+        ]
+        assert len(exhausted_warnings) == 1
+        assert not any(
+            "INFER error handled safely" in r.getMessage() and "budget" in r.getMessage()
+            for r in caplog.records
+        )
+    finally:
+        await orch.stop()
+
+    # Verify a new Orchestrator session starts with a fresh budget and can succeed cleanly.
+    sdk_calls_session2 = 0
+
+    class _SDKSuccess:
+        def __init__(self, api_key: str, timeout_seconds: float) -> None:
+            del api_key, timeout_seconds
+            self.aio = type("_Aio", (), {"models": self})()
+
+        async def generate_content(self, **kwargs: Any) -> Any:
+            nonlocal sdk_calls_session2
+            del kwargs
+            sdk_calls_session2 += 1
+            return type(
+                "_Resp",
+                (),
+                {
+                    "text": json.dumps(
+                        {
+                            "status": "no_op",
+                            "explanation": "Fresh session succeeded.",
+                            "commands": [],
+                        }
+                    ),
+                    "parsed": None,
+                    "usage_metadata": None,
+                },
+            )()
+
+        def close(self) -> None:
+            return None
+
+    orch2 = Orchestrator(
+        settings=settings,
+        logger=logger,
+        enable_screen_loop=False,
+        privacy_gate=PrivacyGate(
+            settings=settings,
+            window_inspector=lambda: ForegroundWindowInfo(
+                is_available=True,
+                process_name="notepad.exe",
+                title="Untitled - Notepad",
+            ),
+        ),
+    )
+    orch2.gemini_client = GeminiClient(
+        settings=settings,
+        budget_limiter=orch2.budget_limiter,
+        intent_manager=orch2.intent_manager,
+        metrics=orch2.metrics,
+        logger=logger,
+        client_factory=_SDKSuccess,
+        privacy_gate=orch2.privacy_gate,
+    )
+
+    await orch2.start()
+    try:
+        assert orch2.inference_budget_exhausted is False
+        assert orch2.budget_limiter.remaining_session_calls() == 1
+        await orch2._handle_observed_frame(_make_frame(1, "hash-fresh"))
+        await orch2.submit_instruction("Fresh session intent", source="voice")
+        await asyncio.sleep(0.08)
+
+        assert sdk_calls_session2 == 1
+        assert orch2.budget_limiter.session_calls == 1
+        assert orch2.inference_failure_reason is None
+    finally:
+        await orch2.stop()
+
+
+@pytest.mark.unit
+async def test_orchestrator_distinguishes_confirmation_cancel_vs_emergency_hotkey() -> None:
+    """Confirm cancel stays CANCELLED/not-uncertain; hotkey enters EMERGENCY_STOPPED."""
+    import json
+    from pathlib import Path
+
+    from app.core.events import EventType
+    from app.execution.emergency import EmergencyStopController
+    from app.monitoring.audit import AuditLogger
+    from app.perception.privacy import ForegroundWindowInfo, PrivacyGate
+
+    settings = AppSettings(
+        _env_file=None,
+        execution_enabled=True,
+        require_action_confirmation=True,
+        execution_pause_seconds=0.0,
+    )
+    awaiting_confirm = asyncio.Event()
+    gui_actions: list[str] = []
+
+    class _NoTouchGui:
+        FAILSAFE = True
+        PAUSE = 0.0
+
+        def click(self, **kwargs: Any) -> None:
+            gui_actions.append("click")
+
+        def mouseUp(self, button: str = "left") -> None:
+            return None
+
+        def keyUp(self, key: str) -> None:
+            return None
+
+    async def _blocking_confirm(cmd: ComputerCommand) -> bool:
+        del cmd
+        awaiting_confirm.set()
+        await asyncio.sleep(5.0)
+        return True
+
+    # Scenario 1: Shutdown during AWAITING_CONFIRMATION -> CANCELLED cleanly (0 clicks)
+    audit_path_1 = Path(settings.audit_log_path).parent / "audit_confirm_cancel.jsonl"
+    orch = Orchestrator(
+        settings=settings,
+        confirmation_handler=_blocking_confirm,
+        enable_screen_loop=False,
+        audit_logger=AuditLogger(log_path=audit_path_1, enabled=True),
+        privacy_gate=PrivacyGate(
+            settings=settings,
+            window_inspector=lambda: ForegroundWindowInfo(
+                is_available=True, process_name="notepad.exe", title="Pad"
+            ),
+        ),
+    )
+    orch.execution_controller.mouse_executor._backend_factory = lambda: _NoTouchGui()
+
+    await orch.start()
+    await orch.state.set_screen_dimensions(1920, 1080)
+    await orch.submit_instruction("Click safely")
+    orch.batch_queue.put(
+        CommandBatch(
+            intent_version=1,
+            commands=[
+                ComputerCommand(
+                    action=ActionType.CLICK,
+                    coordinates=Coordinates(x=100, y=100),
+                    reasoning_summary="Needs confirmation",
+                    intent_version=1,
+                )
+            ],
+        )
+    )
+    await asyncio.wait_for(awaiting_confirm.wait(), timeout=1.0)
+    await asyncio.sleep(0.02)
+    await orch.stop()
+
+    assert gui_actions == []
+    assert orch.execution_uncertain_in_flight is False
+    assert orch.state.lifecycle_state == AgentLifecycleState.STOPPED
+    snap1 = orch.snapshot_metrics()
+    assert snap1["emergency_stopped"] is False
+    assert snap1["worker_completed"] is True
+    audit_events_1 = [
+        json.loads(line) for line in audit_path_1.read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(
+        e["event_type"] == "execution_cancelled" and e["uncertain"] is False for e in audit_events_1
+    )
+
+    # Scenario 2: Raw Win32 hotkey trigger_sync() -> lifecycle EMERGENCY_STOPPED & distinct reason
+    awaiting_confirm_2 = asyncio.Event()
+
+    async def _blocking_confirm_2(cmd: ComputerCommand) -> bool:
+        del cmd
+        awaiting_confirm_2.set()
+        await asyncio.sleep(5.0)
+        return True
+
+    emg = EmergencyStopController()
+    audit_path_2 = Path(settings.audit_log_path).parent / "audit_hotkey_stop.jsonl"
+    orch2 = Orchestrator(
+        settings=settings,
+        confirmation_handler=_blocking_confirm_2,
+        emergency_controller=emg,
+        enable_screen_loop=False,
+        audit_logger=AuditLogger(log_path=audit_path_2, enabled=True),
+        privacy_gate=PrivacyGate(
+            settings=settings,
+            window_inspector=lambda: ForegroundWindowInfo(
+                is_available=True, process_name="notepad.exe", title="Pad"
+            ),
+        ),
+    )
+    orch2.execution_controller.mouse_executor._backend_factory = lambda: _NoTouchGui()
+
+    await orch2.start()
+    await orch2.state.set_screen_dimensions(1920, 1080)
+    await orch2.submit_instruction("Click safely")
+    orch2.batch_queue.put(
+        CommandBatch(
+            intent_version=1,
+            commands=[
+                ComputerCommand(
+                    action=ActionType.CLICK,
+                    coordinates=Coordinates(x=100, y=100),
+                    reasoning_summary="Needs confirmation",
+                    intent_version=1,
+                )
+            ],
+        )
+    )
+    await asyncio.wait_for(awaiting_confirm_2.wait(), timeout=1.0)
+    await asyncio.sleep(0.02)
+    emg.trigger_sync("hotkey:ctrl+alt+shift+escape")
+    await asyncio.sleep(0.05)
+    await orch2.stop()
+
+    assert gui_actions == []
+    assert orch2.state.lifecycle_state == AgentLifecycleState.EMERGENCY_STOPPED
+    snap2 = orch2.snapshot_metrics()
+    assert snap2["emergency_stopped"] is True
+    assert snap2["emergency_reason"] == "hotkey:ctrl+alt+shift+escape"
+    assert snap2["execution_uncertain_in_flight"] is False
+    seen_types = []
+    while (ev := orch2.event_bus.get_nowait()) is not None:
+        seen_types.append(ev.event_type)
+    assert EventType.EMERGENCY_STOP_TRIGGERED.value in seen_types

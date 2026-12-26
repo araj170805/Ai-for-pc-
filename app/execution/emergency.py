@@ -78,6 +78,7 @@ class EmergencyStopController:
 
         self._monitor_stop = threading.Event()
         self._monitor_thread: threading.Thread | None = None
+        self._trigger_callbacks: list[Callable[[str], None]] = []
 
     @property
     def is_stopped(self) -> bool:
@@ -113,6 +114,12 @@ class EmergencyStopController:
         with self._lock:
             self._active_tasks.discard(task)
 
+    def register_trigger_callback(self, callback: Callable[[str], None]) -> None:
+        """Register a lightweight thread-safe callback invoked when emergency stop triggers."""
+        with self._lock:
+            if callback not in self._trigger_callbacks:
+                self._trigger_callbacks.append(callback)
+
     def trigger_sync(self, reason: str = "emergency_stop_triggered") -> None:
         """Immediately latch emergency stop, release inputs, and cancel tracked tasks."""
         cleaned = reason.strip() or "emergency_stop_triggered"
@@ -121,6 +128,7 @@ class EmergencyStopController:
             self._reason = cleaned
             tasks = list(self._active_tasks)
             loop = self._loop
+            callbacks = list(self._trigger_callbacks)
 
         if self._mouse_executor is not None:
             self._mouse_executor.emergency_release()
@@ -130,6 +138,10 @@ class EmergencyStopController:
         if self._shared_state is not None:
             self._shared_state.emergency_stop_event.set()
             self._shared_state.intent_changed_event.set()
+
+        for cb in callbacks:
+            with contextlib.suppress(Exception):
+                cb(cleaned)
 
         if loop is not None and not loop.is_closed():
             for task in tasks:

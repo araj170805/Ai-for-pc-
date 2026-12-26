@@ -411,6 +411,27 @@ class GeminiClient:
             lines.append(f"Execution context: {safe_context}")
         return "\n".join(lines)
 
+    def _build_response_schema(self) -> Any:
+        """Build a Gemini-compatible Schema omitting unsupported additional_properties."""
+        from google.genai import _transformers, types
+
+        raw_schema = _transformers.t_schema(None, GeminiStructuredOutput)
+        if not isinstance(raw_schema, types.Schema):
+            return GeminiStructuredOutput
+        data = raw_schema.model_dump(exclude_none=True)
+
+        def _strip_additional_properties(node: object) -> None:
+            if isinstance(node, dict):
+                node.pop("additional_properties", None)
+                for val in node.values():
+                    _strip_additional_properties(val)
+            elif isinstance(node, list):
+                for item in node:
+                    _strip_additional_properties(item)
+
+        _strip_additional_properties(data)
+        return types.Schema.model_validate(data)
+
     async def _invoke_sdk_once(
         self,
         *,
@@ -428,7 +449,7 @@ class GeminiClient:
             system_instruction=_SYSTEM_INSTRUCTION,
             temperature=0.1,
             response_mime_type="application/json",
-            response_schema=GeminiStructuredOutput,
+            response_schema=self._build_response_schema(),
         )
         return await asyncio.wait_for(
             client.aio.models.generate_content(
@@ -491,6 +512,13 @@ class GeminiClient:
         ):
             raise StaleIntentError(
                 f"Intent version {intent.version} is already superseded before request."
+            )
+
+        if self.budget_limiter.is_session_budget_exhausted:
+            if self.metrics:
+                self.metrics.increment("ai_requests_blocked_budget")
+            raise GeminiInferenceBlockedError(
+                "AI inference blocked by budget guard: session_budget_exhausted"
             )
 
         prep_start_ns = time.perf_counter_ns()

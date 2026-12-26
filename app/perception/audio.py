@@ -552,6 +552,18 @@ class AudioFrameBuffer:
                 return None
         return self.pop_nowait()
 
+    def wake(self) -> None:
+        """Wake any coroutine suspended in ``get()`` without discarding buffered blocks."""
+        with self._lock:
+            loop = self._loop
+            available = self._available
+
+        if loop is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._notify_loop)
+        elif available is not None:
+            available.set()
+
     def clear(self) -> None:
         """Discard all queued audio blocks."""
         with self._lock:
@@ -561,8 +573,9 @@ class AudioFrameBuffer:
 
 
 def normalize_transcript_text(text: str) -> str:
-    """Normalize whitespace and casing for duplicate comparison."""
-    return " ".join(text.strip().split()).lower()
+    """Normalize whitespace, punctuation, and casing for duplicate comparison."""
+    stripped_punct = re.sub(r"[^\w\s]", " ", text.strip())
+    return " ".join(stripped_punct.split()).lower()
 
 
 def validate_transcript_result(
@@ -571,8 +584,9 @@ def validate_transcript_result(
     segment_speech_ratio: float = 1.0,
     max_no_speech_prob: float = 0.85,
     min_avg_logprob: float = -1.8,
+    min_language_probability: float = 0.25,
 ) -> tuple[bool, str | None]:
-    """Reject empty, noise-only, and likely Whisper silence hallucinations."""
+    """Reject empty, noise-only, marginal low-confidence, and Whisper hallucinations."""
     cleaned = " ".join(result.text.strip().split())
     if not cleaned:
         return False, "empty_transcript"
@@ -585,6 +599,20 @@ def validate_transcript_result(
 
     if result.avg_logprob is not None and result.avg_logprob < min_avg_logprob:
         return False, "low_confidence_logprob"
+
+    if (
+        result.language_probability is not None
+        and result.language_probability < min_language_probability
+    ):
+        return False, "low_language_confidence"
+
+    if (
+        result.avg_logprob is not None
+        and result.avg_logprob < -1.2
+        and result.no_speech_prob is not None
+        and result.no_speech_prob >= 0.5
+    ):
+        return False, "low_confidence_borderline_speech"
 
     normalized = cleaned.lower()
     if normalized in _HALLUCINATION_PHRASES and (
@@ -1136,8 +1164,8 @@ class AudioObserver:
         self._stream_activated_during_run = True
         return device_info
 
-    async def close(self) -> None:
-        """Stop microphone stream, clear buffers, and release transcriber resources."""
+    def _stop_stream_intake(self) -> None:
+        """Stop and close only the audio input stream, preserving buffered audio and state."""
         stream = self._stream
         self._stream = None
         self._is_active = False
@@ -1152,6 +1180,9 @@ class AudioObserver:
                 with contextlib.suppress(Exception):
                     stream.close()
 
+    async def close(self) -> None:
+        """Stop microphone stream, clear buffers, and release transcriber resources."""
+        self._stop_stream_intake()
         self.audio_buffer.clear()
         self.segmenter.reset()
         await asyncio.shield(self.transcriber.close())
@@ -1402,6 +1433,14 @@ class AudioObserver:
                     continue
 
                 await self.process_frame(frame, on_transcript=on_transcript)
+                if on_vad is not None and self.segmenter.last_decision is not None:
+                    on_vad(self.segmenter.last_decision)
+
+            # Halt stream intake before draining queued blocks so trailing captured speech
+            # frames are evaluated and flushed instead of discarded on exit.
+            self._stop_stream_intake()
+            while (remaining := self.audio_buffer.pop_nowait()) is not None:
+                await self.process_frame(remaining, on_transcript=on_transcript)
                 if on_vad is not None and self.segmenter.last_decision is not None:
                     on_vad(self.segmenter.last_decision)
 

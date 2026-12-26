@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import json
 import sys
+import threading
 import time
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -750,13 +751,70 @@ def main(argv: Sequence[str] | None = None) -> int:
     return asyncio.run(_run_foundation(settings, json_logs=args.json_logs))
 
 
+def _read_win_tty_line_cancellable(
+    prompt: str,
+    *,
+    cancel_event: threading.Event,
+    timeout_seconds: float | None = None,
+) -> str:
+    """Read a line from Windows interactive console without blocking shutdown indefinitely."""
+    import msvcrt
+
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    chars: list[str] = []
+    deadline = time.perf_counter() + timeout_seconds if timeout_seconds is not None else None
+    while not cancel_event.is_set():
+        if deadline is not None and time.perf_counter() >= deadline:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            return ""
+        if msvcrt.kbhit():
+            ch = msvcrt.getwch()
+            if ch in ("\r", "\n"):
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                return "".join(chars)
+            if ch == "\x03":
+                raise KeyboardInterrupt
+            if ch in ("\x08", "\x7f"):
+                if chars:
+                    chars.pop()
+                    sys.stdout.write("\b \b")
+                    sys.stdout.flush()
+                continue
+            chars.append(ch)
+            sys.stdout.write(ch)
+            sys.stdout.flush()
+        time.sleep(0.05)
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+    return ""
+
+
 def _prompt_yes_no(
     prompt: str,
     *,
     input_fn: Callable[[str], str],
+    cancel_event: threading.Event | None = None,
+    timeout_seconds: float | None = None,
 ) -> bool:
+    if cancel_event is not None and cancel_event.is_set():
+        return False
     try:
-        answer = input_fn(prompt)
+        if (
+            cancel_event is not None
+            and input_fn is input
+            and sys.platform == "win32"
+            and sys.stdin.isatty()
+        ):
+            answer = _read_win_tty_line_cancellable(
+                prompt,
+                cancel_event=cancel_event,
+                timeout_seconds=timeout_seconds,
+            )
+        else:
+            answer = input_fn(prompt)
     except (EOFError, KeyboardInterrupt):
         return False
     return answer.strip().lower() in ("y", "yes")
@@ -849,13 +907,18 @@ def build_interactive_confirmation_handler(
     settings: AppSettings,
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
+    cancel_event: threading.Event | None = None,
 ) -> ConfirmationCallback:
     """Create an async non-blocking per-action confirmation callback for interactive runs."""
     prompt_lock = asyncio.Lock()
     secrets = settings.secret_values()
 
     async def _confirm(command: ComputerCommand) -> bool:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
         async with prompt_lock:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
             details: list[str] = [f"action={command.action.value}"]
             if command.x is not None and command.y is not None:
                 details.append(f"coords=({command.x}, {command.y})")
@@ -880,6 +943,8 @@ def build_interactive_confirmation_handler(
                 _prompt_yes_no,
                 "Approve executing this action? [y/N]: ",
                 input_fn=input_fn,
+                cancel_event=cancel_event,
+                timeout_seconds=settings.confirmation_timeout_seconds,
             )
 
     return _confirm
@@ -942,10 +1007,12 @@ async def run_interactive_session(
         "to halt execution and release held inputs."
     )
 
+    confirm_cancel_event = threading.Event()
     confirmation_handler = build_interactive_confirmation_handler(
         settings=settings,
         input_fn=input_fn,
         output_fn=output_fn,
+        cancel_event=confirm_cancel_event,
     )
     orchestrator = Orchestrator(
         settings,
@@ -961,6 +1028,9 @@ async def run_interactive_session(
         enable_screen_loop=screen_active,
         privacy_gate=privacy_gate,
         monitor_discovery=monitor_discovery or WindowsMonitorDiscovery(),
+    )
+    orchestrator.emergency_controller.register_trigger_callback(
+        lambda _reason: confirm_cancel_event.set()
     )
     if mss_factory is not None and screen_observer is None:
         orchestrator.screen_observer = ScreenObserver(
@@ -1018,6 +1088,18 @@ async def run_interactive_session(
                 )
                 if int(payload.get("command_count", 0)) == 0:
                     exec_done_event.set()
+            elif event.event_type == EventType.INFERENCE_BUDGET_EXHAUSTED.value:
+                reason = payload.get("failure_reason")
+                used = payload.get("session_calls")
+                cap = payload.get("max_calls_per_session")
+                detail = f" | failure_reason={reason}" if reason else ""
+                output_fn(f"[INFER] Session inference budget exhausted ({used}/{cap}){detail}.")
+                if (
+                    reason
+                    and orchestrator.batch_queue.qsize() == 0
+                    and not orchestrator._execution_in_flight
+                ):
+                    exec_done_event.set()
             elif event.event_type == EventType.COMMAND_EXECUTION_STARTED.value:
                 latest = orchestrator.state.latest_screen_frame
                 if latest is not None:
@@ -1037,6 +1119,11 @@ async def run_interactive_session(
                         timeout_seconds=1.5,
                     )
                     outcome_verified = changed
+                    orchestrator.record_outcome_verification(
+                        verified=changed,
+                        intent_version=payload.get("intent_version"),
+                        frame_id=post_frame.frame_id if post_frame is not None else None,
+                    )
                     if changed and post_frame is not None:
                         output_fn(
                             f"[VERIFY] Post-execution screen change observed "
@@ -1047,14 +1134,52 @@ async def run_interactive_session(
                             "[VERIFY] No post-execution screen change observed within window."
                         )
                 exec_done_event.set()
+            elif event.event_type == EventType.COMMAND_EXECUTION_CANCELLED.value:
+                outcome_verified = False
+                output_fn(
+                    f"[EXECUTE CANCELLED] executed={payload.get('executed', 0)}, "
+                    f"cancelled={payload.get('cancelled', 0)}, "
+                    f"uncertain={payload.get('uncertain', 0)}, "
+                    f"partial={payload.get('partial_execution', False)}, "
+                    f"emergency_stop={payload.get('emergency_stop', False)}, "
+                    f"reason={payload.get('stop_reason')}"
+                )
+                exec_done_event.set()
             elif event.event_type == EventType.EMERGENCY_STOP_TRIGGERED.value:
+                confirm_cancel_event.set()
                 output_fn(f"[EMERGENCY STOP] Triggered ({payload.get('reason')}).")
                 exec_done_event.set()
+
+    if settings.audio_enabled and orchestrator.audio_observer is not None:
+        with contextlib.suppress(Exception):
+            await orchestrator.audio_observer.transcriber.initialize()
+            await orchestrator.audio_observer.transcriber.warmup()
+            await asyncio.to_thread(orchestrator.audio_observer.vad._ensure_runner)
 
     await orchestrator.start()
     event_task = asyncio.create_task(_watch_events(), name="interactive-event-watcher")
 
     try:
+        if settings.audio_enabled and orchestrator.audio_observer is not None:
+            max_wait_s = min(3.0, duration_seconds) if duration_seconds is not None else 3.0
+            deadline = time.perf_counter() + max(0.05, max_wait_s)
+            while time.perf_counter() < deadline and not orchestrator._stop_event.is_set():
+                buf = orchestrator.audio_observer.audio_buffer
+                if orchestrator.audio_observer.is_active and (
+                    buf.total_received > 0 or orchestrator.audio_observer._blocks_captured > 0
+                ):
+                    break
+                await asyncio.sleep(0.02)
+            if orchestrator.audio_observer.is_active:
+                dev = orchestrator.audio_observer.active_device
+                dev_label = f"[{dev.index}] {dev.name}" if dev is not None else "active"
+                output_fn(
+                    f"MICROPHONE ACTIVE — SPEAK NOW "
+                    f"(device={dev_label}, "
+                    f"capture_sr={orchestrator.audio_observer._capture_sample_rate}Hz, "
+                    f"process_sr={settings.audio_sample_rate}Hz)"
+                )
+
         if instruction is not None and instruction.strip():
             if screen_active and orchestrator.state.latest_screen_frame is None:
                 with contextlib.suppress(TimeoutError):
@@ -1067,12 +1192,72 @@ async def run_interactive_session(
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(exec_done_event.wait(), timeout=10.0)
         elif duration_seconds is not None:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(orchestrator._stop_event.wait(), timeout=duration_seconds)
+            stop_wait = asyncio.create_task(
+                orchestrator._stop_event.wait(),
+                name="interactive-wait-stop",
+            )
+            watched: list[asyncio.Task[Any]] = [stop_wait]
+            done_wait: asyncio.Task[Any] | None = None
+            if settings.ai_enabled:
+                done_wait = asyncio.create_task(
+                    exec_done_event.wait(),
+                    name="interactive-wait-done",
+                )
+                watched.append(done_wait)
+            try:
+                _, pending = await asyncio.wait(
+                    watched,
+                    timeout=duration_seconds,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending:
+                    p.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+            except BaseException:
+                for t in watched:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*watched, return_exceptions=True)
+                raise
+
+            if (
+                settings.audio_enabled
+                and not orchestrator._stop_event.is_set()
+                and not exec_done_event.is_set()
+            ):
+                has_intent = await orchestrator.stop_audio_capture(drain_timeout_seconds=10.0)
+                if has_intent and settings.ai_enabled and not exec_done_event.is_set():
+                    tail_timeout = max(settings.ai_request_timeout_seconds + 15.0, 20.0)
+                    stop_tail = asyncio.create_task(
+                        orchestrator._stop_event.wait(),
+                        name="interactive-tail-stop",
+                    )
+                    done_tail = asyncio.create_task(
+                        exec_done_event.wait(),
+                        name="interactive-tail-done",
+                    )
+                    try:
+                        _, pending_tail = await asyncio.wait(
+                            [stop_tail, done_tail],
+                            timeout=tail_timeout,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for p in pending_tail:
+                            p.cancel()
+                        if pending_tail:
+                            await asyncio.gather(*pending_tail, return_exceptions=True)
+                    except BaseException:
+                        for t in (stop_tail, done_tail):
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(stop_tail, done_tail, return_exceptions=True)
+                        raise
         else:
             output_fn("Interactive session active. Press Ctrl+C to stop.")
             await orchestrator._stop_event.wait()
     finally:
+        confirm_cancel_event.set()
         orchestrator.request_shutdown("interactive_complete")
         await orchestrator.stop()
         event_task.cancel()
@@ -1080,12 +1265,26 @@ async def run_interactive_session(
             await event_task
 
     summary = orchestrator.snapshot_metrics()
-    output_fn(
+    failure_reason = summary.get("inference_failure_reason")
+    infer_status = summary.get("inference_stop_reason") or (
+        "idle" if summary.get("session_calls", 0) == 0 and failure_reason is None else "ok"
+    )
+    summary_line = (
         "Interactive summary: "
         f"state={summary.get('lifecycle_state')} | "
         f"intent_v={summary.get('intent_version')} | "
-        f"outcome_verified={outcome_verified}"
+        f"outcome_verified={outcome_verified} | "
+        f"infer_budget={summary.get('session_calls')}/{summary.get('session_budget_limit')} | "
+        f"infer_status={infer_status} | "
+        f"emergency_stopped={summary.get('emergency_stopped')} | "
+        f"partial_exec={summary.get('partial_execution')} | "
+        f"uncertain_worker={summary.get('execution_uncertain_in_flight')}"
     )
+    if summary.get("emergency_reason"):
+        summary_line += f" | emergency_reason={summary.get('emergency_reason')}"
+    if failure_reason:
+        summary_line += f" | failure_reason={failure_reason}"
+    output_fn(summary_line)
     return 0
 
 

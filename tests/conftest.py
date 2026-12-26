@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from app.core.config import AppSettings
@@ -11,7 +12,10 @@ from PIL import Image
 
 
 @pytest.fixture(autouse=True)
-def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _isolate_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> Iterator[None]:
     """Clear SkyPilot environment variables so host `.env` or shell state cannot leak."""
     keys = (
         "GEMINI_API_KEY",
@@ -64,9 +68,15 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         "PRIVACY_BLOCKED_APPS",
         "PRIVACY_BLOCKED_TITLE_PATTERNS",
         "BENCHMARK_ENABLED",
+        "AUDIT_LOGGING_ENABLED",
+        "AUDIT_LOG_PATH",
+        "AUDIT_LOG_MAX_BYTES",
+        "AUDIT_LOG_BACKUP_COUNT",
+        "CONFIRMATION_TIMEOUT_SECONDS",
     )
     for key in keys:
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("AUDIT_LOG_PATH", str(tmp_path / "skypilot_audit_test.jsonl"))
     yield
 
 

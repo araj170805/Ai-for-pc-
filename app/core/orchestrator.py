@@ -43,6 +43,7 @@ from app.intelligence.gemini import (
     StaleIntentError,
 )
 from app.intelligence.intent import IntentManager
+from app.monitoring.audit import AuditLogger
 from app.monitoring.logger import redact_text
 from app.monitoring.metrics import MetricsCollector
 from app.perception.audio import (
@@ -76,10 +77,18 @@ class Orchestrator:
         privacy_gate: PrivacyGate | None = None,
         monitor_discovery: WindowsMonitorDiscovery | None = None,
         allow_mixed_dpi: bool = False,
+        audit_logger: AuditLogger | None = None,
     ) -> None:
         self.settings = settings
         self.logger = logger or logging.getLogger("skypilot.orchestrator")
         self.metrics = metrics or MetricsCollector(enabled=settings.benchmark_enabled)
+        self.audit_logger = audit_logger or AuditLogger(
+            log_path=settings.audit_log_path,
+            max_bytes=settings.audit_log_max_bytes,
+            backup_count=settings.audit_log_backup_count,
+            enabled=settings.audit_logging_enabled,
+            secrets=settings.secret_values(),
+        )
         self._dry_run_execution = dry_run_execution
         self._enable_hotkey_monitor = enable_hotkey_monitor
         self._enable_screen_loop = enable_screen_loop
@@ -107,6 +116,12 @@ class Orchestrator:
 
         if audio_observer is not None:
             self.audio_observer = audio_observer
+            if self.audio_observer.intent_manager is None:
+                self.audio_observer.intent_manager = self.intent_manager
+            if self.audio_observer.event_bus is None:
+                self.audio_observer.event_bus = self.event_bus
+            if self.audio_observer.metrics is None:
+                self.audio_observer.metrics = self.metrics
             self.voice_listener = VoiceListener(
                 settings=settings,
                 metrics=self.metrics,
@@ -147,22 +162,38 @@ class Orchestrator:
             logger=self.logger,
             confirmation_handler=confirmation_handler,
             emergency_controller=emergency_controller,
+            privacy_gate=self.privacy_gate,
+            audit_logger=self.audit_logger,
         )
+        if getattr(self.execution_controller, "privacy_gate", None) is None:
+            self.execution_controller.privacy_gate = self.privacy_gate
+        if getattr(self.execution_controller, "audit_logger", None) is None:
+            self.execution_controller.audit_logger = self.audit_logger
         self.action_validator = self.execution_controller.validator
         self.mouse_executor = self.execution_controller.mouse_executor
         self.keyboard_executor = self.execution_controller.keyboard_executor
         self.emergency_controller = self.execution_controller.emergency_controller
         if self.emergency_controller._shared_state is None:
             self.emergency_controller._shared_state = self.state
+        self.emergency_controller.register_trigger_callback(self._on_emergency_triggered)
 
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_event = asyncio.Event()
+        self._listen_stop_event = asyncio.Event()
         self._stop_lock = asyncio.Lock()
         self._tasks: dict[LoopName, asyncio.Task[None]] = {}
         self._inflight_infer_task: asyncio.Task[GeminiResponse] | None = None
         self._awaiting_first_frame_version: int | None = None
         self._execution_in_flight = False
         self._execution_uncertain_in_flight = False
+        self._emergency_triggered = False
+        self._emergency_event_published = False
         self._shutdown_reason: str | None = None
+        self._inference_budget_exhausted: bool = self.budget_limiter.is_session_budget_exhausted
+        self._inference_stop_reason: str | None = (
+            "session_budget_exhausted" if self._inference_budget_exhausted else None
+        )
+        self._inference_failure_reason: str | None = None
 
     @property
     def is_running(self) -> bool:
@@ -176,6 +207,52 @@ class Orchestrator:
         """Return True if EXECUTE was cancelled while a worker-thread call was active."""
         return self._execution_uncertain_in_flight
 
+    @property
+    def inference_budget_exhausted(self) -> bool:
+        """Return True once session inference budget is exhausted for this session."""
+        return self._inference_budget_exhausted or self.budget_limiter.is_session_budget_exhausted
+
+    @property
+    def inference_failure_reason(self) -> str | None:
+        """Return sanitized inference failure reason recorded in this session, if any."""
+        return self._inference_failure_reason
+
+    def _latch_inference_budget_exhausted(self, *, failure_reason: str | None = None) -> None:
+        """Mark session inference budget terminally exhausted and log/emit at most once."""
+        if failure_reason:
+            self._inference_failure_reason = self._sanitize(failure_reason)
+        self._inference_stop_reason = "session_budget_exhausted"
+        if self._inference_budget_exhausted:
+            return
+
+        self._inference_budget_exhausted = True
+        self.inference_queue.clear()
+        self.metrics.increment("ai_session_budget_exhausted")
+        if self._inference_failure_reason:
+            self.logger.warning(
+                "Session inference budget exhausted (%d/%d) after error (%s); "
+                "halting further inference for this session.",
+                self.budget_limiter.session_calls,
+                self.budget_limiter.max_calls_per_session,
+                self._inference_failure_reason,
+            )
+        else:
+            self.logger.warning(
+                "Session inference budget exhausted (%d/%d); "
+                "halting further inference for this session.",
+                self.budget_limiter.session_calls,
+                self.budget_limiter.max_calls_per_session,
+            )
+        self._publish_event(
+            LoopName.INFER,
+            EventType.INFERENCE_BUDGET_EXHAUSTED,
+            {
+                "session_calls": self.budget_limiter.session_calls,
+                "max_calls_per_session": self.budget_limiter.max_calls_per_session,
+                "failure_reason": self._inference_failure_reason,
+            },
+        )
+
     def _publish_event(self, loop: LoopName, event_type: EventType, payload: object) -> None:
         evicted = self.event_bus.publish(
             AgentEvent(loop=loop, event_type=event_type.value, payload=payload)
@@ -185,6 +262,41 @@ class Orchestrator:
 
     def _sanitize(self, text: str) -> str:
         return redact_text(text, secrets=self.settings.secret_values())
+
+    def _on_emergency_triggered(self, reason: str) -> None:
+        """Thread-safe emergency callback ensuring hotkey stops wake loops distinctly."""
+        self._emergency_triggered = True
+        self._shutdown_reason = f"emergency_stop:{reason}"
+        self.audit_logger.record(
+            "emergency_stop_triggered",
+            intent_version=self.state.intent_version,
+            reason=reason,
+            emergency_stop=True,
+        )
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self.request_shutdown, f"emergency_stop:{reason}")
+        else:
+            self._stop_event.set()
+            self._listen_stop_event.set()
+
+    def record_outcome_verification(
+        self,
+        *,
+        verified: bool,
+        intent_version: int | None = None,
+        frame_id: int | None = None,
+    ) -> None:
+        """Record post-execution visual verification status in the session audit log."""
+        self.audit_logger.record(
+            "outcome_verification",
+            intent_version=(
+                intent_version if intent_version is not None else self.state.intent_version
+            ),
+            outcome_verified=verified,
+            details={"frame_id": frame_id},
+        )
 
     async def start_dry_run(self) -> None:
         """Verify initialization boundaries and shutdown cleanly without AI or desktop IO."""
@@ -200,10 +312,31 @@ class Orchestrator:
         """Request non-blocking shutdown and wake all loops immediately."""
         self._shutdown_reason = reason.strip() or "shutdown_requested"
         self._stop_event.set()
+        self._listen_stop_event.set()
+        audio_buffer = getattr(self.audio_observer, "audio_buffer", None)
+        if audio_buffer is not None and hasattr(audio_buffer, "wake"):
+            audio_buffer.wake()
         self.state.intent_changed_event.set()
         self.state.frame_updated_event.set()
         self.inference_queue.wake()
         self.batch_queue.wake()
+
+    async def stop_audio_capture(self, *, drain_timeout_seconds: float = 10.0) -> bool:
+        """Stop microphone intake cleanly while letting LISTEN flush any active utterance.
+
+        Keeps INFER and EXECUTE running so a newly flushed segment can complete Whisper
+        transcription and submit a live intent. Returns True when an active intent exists.
+        """
+        self._listen_stop_event.set()
+        audio_buffer = getattr(self.audio_observer, "audio_buffer", None)
+        if audio_buffer is not None and hasattr(audio_buffer, "wake"):
+            audio_buffer.wake()
+
+        listen_task = self._tasks.get(LoopName.LISTEN)
+        if listen_task is not None and not listen_task.done():
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
+                await asyncio.wait_for(asyncio.shield(listen_task), timeout=drain_timeout_seconds)
+        return self.state.intent_version > 0 and self.state.active_intent is not None
 
     async def start(self) -> None:
         """Start all four concurrent loops and transition lifecycle state to RUNNING."""
@@ -212,11 +345,22 @@ class Orchestrator:
         if self.emergency_controller.is_stopped or self.state.emergency_stop_event.is_set():
             raise RuntimeError("Cannot start Orchestrator while emergency stop is active.")
 
+        self._loop = asyncio.get_running_loop()
         self._stop_event.clear()
+        self._listen_stop_event.clear()
         self._shutdown_reason = None
         self._execution_uncertain_in_flight = False
+        self._emergency_triggered = False
+        self._emergency_event_published = False
         self._privacy_paused = False
         self._privacy_verified_frame_id = None
+        self.execution_controller._is_shutting_down = False
+        if self.budget_limiter.is_session_budget_exhausted:
+            self._latch_inference_budget_exhausted()
+        else:
+            self._inference_budget_exhausted = False
+            self._inference_stop_reason = None
+            self._inference_failure_reason = None
         if self.settings.execution_enabled and not self._dry_run_execution:
             # Ensure PyAutoGUI initializes Win32 process DPI awareness before taking the
             # baseline MonitorTopologySnapshot so awareness doesn't flip mid-session (0 -> 1).
@@ -300,6 +444,7 @@ class Orchestrator:
             ):
                 await self.state.set_lifecycle_state(AgentLifecycleState.STOPPING)
 
+            self.execution_controller.mark_shutting_down()
             self.request_shutdown(self._shutdown_reason or "orchestrator_stop")
 
             if self._inflight_infer_task is not None and not self._inflight_infer_task.done():
@@ -323,14 +468,46 @@ class Orchestrator:
             self.inference_queue.clear()
             self.batch_queue.clear()
 
+            is_emergency = (
+                self._emergency_triggered
+                or self.emergency_controller.is_stopped
+                or self.state.emergency_stop_event.is_set()
+            )
+            if is_emergency:
+                reason = (
+                    self.emergency_controller.reason
+                    or self.state.emergency_stop_reason
+                    or "emergency_stop_triggered"
+                )
+                self._shutdown_reason = f"emergency_stop:{reason}"
+                if not self._emergency_event_published:
+                    self._emergency_event_published = True
+                    self._publish_event(
+                        LoopName.EXECUTE,
+                        EventType.EMERGENCY_STOP_TRIGGERED,
+                        {"reason": reason},
+                    )
+                if self.state.lifecycle_state != AgentLifecycleState.ERROR:
+                    await self.state.set_lifecycle_state(AgentLifecycleState.EMERGENCY_STOPPED)
+
             shutdown_ms = (time.perf_counter_ns() - shutdown_start_ns) / 1_000_000.0
             self.metrics.record_latency_ms("orchestrator_shutdown", shutdown_ms)
+            self.audit_logger.record(
+                "orchestrator_shutdown",
+                intent_version=self.state.intent_version,
+                reason=self._shutdown_reason or "orchestrator_stop",
+                emergency_stop=is_emergency,
+                worker_completed=self.execution_controller.worker_completed,
+                uncertain=self._execution_uncertain_in_flight,
+                details={"shutdown_ms": round(shutdown_ms, 3)},
+            )
             self._publish_event(
                 LoopName.EXECUTE,
                 EventType.SYSTEM_SHUTDOWN,
                 {
                     "reason": self._shutdown_reason or "orchestrator_stop",
                     "shutdown_ms": shutdown_ms,
+                    "emergency_stop": is_emergency,
                 },
             )
 
@@ -339,6 +516,8 @@ class Orchestrator:
                 AgentLifecycleState.ERROR,
             ):
                 await self.state.set_lifecycle_state(AgentLifecycleState.STOPPED)
+
+            self.audit_logger.close()
 
     async def _close_subsystems(self) -> None:
         with contextlib.suppress(Exception):
@@ -352,15 +531,18 @@ class Orchestrator:
 
     async def emergency_stop(self, reason: str = "operator_requested") -> None:
         """Immediately latch emergency stop, release inputs, and halt all four loops."""
+        self._emergency_triggered = True
         await self.state.trigger_emergency_stop(reason)
         self.emergency_controller.trigger_sync(reason)
         self.mouse_executor.emergency_release()
         self.keyboard_executor.emergency_release()
-        self._publish_event(
-            LoopName.EXECUTE,
-            EventType.EMERGENCY_STOP_TRIGGERED,
-            {"reason": reason},
-        )
+        if not self._emergency_event_published:
+            self._emergency_event_published = True
+            self._publish_event(
+                LoopName.EXECUTE,
+                EventType.EMERGENCY_STOP_TRIGGERED,
+                {"reason": reason},
+            )
         self.request_shutdown(f"emergency_stop:{reason}")
         await self.stop()
 
@@ -388,6 +570,10 @@ class Orchestrator:
             self._inflight_infer_task.cancel()
 
         self._prune_stale_batches(current_version=intent_version)
+        if self.inference_budget_exhausted:
+            self._latch_inference_budget_exhausted()
+            return
+
         frame = self.state.latest_screen_frame
         self.inference_queue.put(
             InferenceRequest(
@@ -527,6 +713,9 @@ class Orchestrator:
 
             active_intent = self.state.active_intent
             if active_intent is not None:
+                if self.inference_budget_exhausted:
+                    self._latch_inference_budget_exhausted()
+                    return
                 reason = (
                     "user_instruction"
                     if self._awaiting_first_frame_version == active_intent.version
@@ -599,10 +788,14 @@ class Orchestrator:
             await self._stop_event.wait()
             return
 
-        while not self._stop_event.is_set() and not self.state.emergency_stop_event.is_set():
+        while (
+            not self._stop_event.is_set()
+            and not self._listen_stop_event.is_set()
+            and not self.state.emergency_stop_event.is_set()
+        ):
             try:
                 await self.audio_observer.run(
-                    stop_event=self._stop_event,
+                    stop_event=self._listen_stop_event,
                     on_transcript=self._handle_transcript,
                 )
                 break
@@ -619,11 +812,21 @@ class Orchestrator:
 
     async def _infer_loop(self) -> None:
         while not self._stop_event.is_set() and not self.state.emergency_stop_event.is_set():
+            if self.inference_budget_exhausted:
+                self._latch_inference_budget_exhausted()
+                await self._stop_event.wait()
+                break
+
             request = await self.inference_queue.get()
             if self._stop_event.is_set() or self.state.emergency_stop_event.is_set():
                 break
             if request is None:
                 continue
+
+            if self.inference_budget_exhausted:
+                self._latch_inference_budget_exhausted()
+                await self._stop_event.wait()
+                break
 
             if not self.settings.ai_enabled:
                 self.metrics.increment("ai_requests_blocked_disabled")
@@ -639,8 +842,29 @@ class Orchestrator:
                 continue
 
             if frame.is_expired(self.settings.frame_max_age_ms):
-                self.metrics.increment("ai_requests_blocked_stale_frame")
-                continue
+                # A static desktop produces UNCHANGED frames that are filtered from
+                # latest_screen_frame; capture one fresh encoded frame on demand instead
+                # of dropping a spoken command just because the screen stayed still.
+                refreshed: ScreenFrame | None = None
+                if self._enable_screen_loop:
+                    with contextlib.suppress(ScreenCaptureError):
+                        refreshed = await self.screen_observer.capture_once(
+                            publish=False,
+                            force_encode=True,
+                        )
+                if refreshed is None or refreshed.is_expired(self.settings.frame_max_age_ms):
+                    self.metrics.increment("ai_requests_blocked_stale_frame")
+                    continue
+                if refreshed.privacy_checked and not refreshed.privacy_allowed:
+                    self._check_privacy()
+                    self.metrics.increment("ai_requests_blocked_privacy")
+                    self._privacy_verified_frame_id = None
+                    await self.state.clear_screen_frame()
+                    self._awaiting_first_frame_version = intent.version
+                    continue
+                self._privacy_verified_frame_id = refreshed.frame_id
+                await self.state.update_screen_frame(refreshed)
+                frame = refreshed
 
             if (frame.privacy_checked and not frame.privacy_allowed) or (
                 self._privacy_verified_frame_id != frame.frame_id
@@ -683,9 +907,27 @@ class Orchestrator:
                 if self._stop_event.is_set() or self.state.emergency_stop_event.is_set():
                     raise
                 self.metrics.increment("stale_inference_count")
+                if self.budget_limiter.is_session_budget_exhausted:
+                    self._latch_inference_budget_exhausted()
+                    await self._stop_event.wait()
+                    break
+                continue
+            except GeminiInferenceBlockedError as exc:
+                self.metrics.increment("loop_failures")
+                safe_err = self._sanitize(str(exc))
+                if (
+                    self.budget_limiter.is_session_budget_exhausted
+                    or "session_budget_exhausted" in safe_err
+                ):
+                    self._latch_inference_budget_exhausted(
+                        failure_reason=self._inference_failure_reason or safe_err
+                    )
+                    await self._stop_event.wait()
+                    break
+                self._inference_failure_reason = safe_err
+                self.logger.warning("INFER error handled safely: %s", safe_err)
                 continue
             except (
-                GeminiInferenceBlockedError,
                 GeminiApiError,
                 GeminiResponseParseError,
                 StaleIntentError,
@@ -694,7 +936,13 @@ class Orchestrator:
                 EmptyInstructionError,
             ) as exc:
                 self.metrics.increment("loop_failures")
-                self.logger.warning("INFER error handled safely: %s", self._sanitize(str(exc)))
+                safe_err = self._sanitize(str(exc))
+                self._inference_failure_reason = safe_err
+                self.logger.warning("INFER error handled safely: %s", safe_err)
+                if self.budget_limiter.is_session_budget_exhausted:
+                    self._latch_inference_budget_exhausted(failure_reason=safe_err)
+                    await self._stop_event.wait()
+                    break
                 continue
             finally:
                 self._inflight_infer_task = None
@@ -705,8 +953,14 @@ class Orchestrator:
                 or not await self.intent_manager.is_current(resp.batch.intent_version)
             ):
                 self.metrics.increment("stale_inference_count")
+                if self.budget_limiter.is_session_budget_exhausted:
+                    self._latch_inference_budget_exhausted()
+                    await self._stop_event.wait()
+                    break
                 continue
 
+            self._inference_failure_reason = None
+            self._inference_stop_reason = None
             self._publish_event(
                 LoopName.INFER,
                 EventType.INFERENCE_COMPLETED,
@@ -734,6 +988,11 @@ class Orchestrator:
                         "command_count": len(resp.batch.commands),
                     },
                 )
+
+            if self.budget_limiter.is_session_budget_exhausted:
+                self._latch_inference_budget_exhausted()
+                await self._stop_event.wait()
+                break
 
     async def _next_batch_or_legacy_command(self) -> CommandBatch | None:
         if not self.command_queue.empty():
@@ -808,6 +1067,11 @@ class Orchestrator:
                 topology = self.monitor_discovery.snapshot()
                 monitor_geometry = topology.get_monitor(self.settings.screen_monitor_index)
 
+            if getattr(self.execution_controller, "privacy_gate", None) is None:
+                self.execution_controller.privacy_gate = self.privacy_gate
+            if getattr(self.execution_controller, "audit_logger", None) is None:
+                self.execution_controller.audit_logger = self.audit_logger
+
             self._execution_in_flight = True
             try:
                 report = await self.execution_controller.execute_batch(
@@ -821,6 +1085,34 @@ class Orchestrator:
                     allow_mixed_dpi=self._allow_mixed_dpi,
                 )
             except asyncio.CancelledError:
+                was_worker_active = getattr(
+                    self.execution_controller, "worker_dispatch_in_flight", True
+                )
+                if was_worker_active:
+                    self._execution_uncertain_in_flight = True
+                    self.logger.warning(
+                        "EXECUTE cancelled while worker operation may still be in flight; "
+                        "input release triggered and further dispatch blocked."
+                    )
+                self.mouse_executor.emergency_release()
+                self.keyboard_executor.emergency_release()
+                self.audit_logger.record(
+                    "execution_loop_cancelled",
+                    intent_version=batch.intent_version,
+                    reason=(
+                        f"emergency_stop:{self.emergency_controller.reason}"
+                        if self.emergency_controller.is_stopped
+                        else "execute_task_cancelled"
+                    ),
+                    emergency_stop=self.emergency_controller.is_stopped,
+                    worker_completed=not was_worker_active,
+                    uncertain=was_worker_active,
+                )
+                raise
+            finally:
+                self._execution_in_flight = False
+
+            if report.uncertain_count > 0:
                 self._execution_uncertain_in_flight = True
                 self.mouse_executor.emergency_release()
                 self.keyboard_executor.emergency_release()
@@ -828,14 +1120,40 @@ class Orchestrator:
                     "EXECUTE cancelled while worker operation may still be in flight; "
                     "input release triggered and further dispatch blocked."
                 )
-                raise
-            finally:
-                self._execution_in_flight = False
 
-            if report.cancelled_count > 0:
-                self._execution_uncertain_in_flight = True
+            if report.cancelled_count > 0 or report.uncertain_count > 0:
                 self.mouse_executor.emergency_release()
                 self.keyboard_executor.emergency_release()
+                self.audit_logger.record(
+                    "batch_execution_cancelled",
+                    intent_version=report.intent_version,
+                    reason=report.stop_reason or "execution_cancelled",
+                    emergency_stop=self.emergency_controller.is_stopped,
+                    worker_completed=self.execution_controller.worker_completed,
+                    partial_execution=report.partial_execution,
+                    uncertain=report.uncertain_count > 0,
+                    details={
+                        "executed": report.executed_count,
+                        "cancelled": report.cancelled_count,
+                        "uncertain": report.uncertain_count,
+                    },
+                )
+                self._publish_event(
+                    LoopName.EXECUTE,
+                    EventType.COMMAND_EXECUTION_CANCELLED,
+                    {
+                        "request_id": report.request_id,
+                        "intent_version": report.intent_version,
+                        "executed": report.executed_count,
+                        "cancelled": report.cancelled_count,
+                        "uncertain": report.uncertain_count,
+                        "partial_execution": report.partial_execution,
+                        "emergency_stop": self.emergency_controller.is_stopped,
+                        "stop_reason": report.stop_reason,
+                        "worker_completed": self.execution_controller.worker_completed,
+                    },
+                )
+                break
 
             self._publish_event(
                 LoopName.EXECUTE,
@@ -849,6 +1167,10 @@ class Orchestrator:
                     "failed": report.failed_count,
                     "stale": report.stale_count,
                     "cancelled": report.cancelled_count,
+                    "uncertain": report.uncertain_count,
+                    "partial_execution": report.partial_execution,
+                    "stopped_early": report.stopped_early,
+                    "stop_reason": report.stop_reason,
                 },
             )
 
@@ -864,6 +1186,26 @@ class Orchestrator:
             "event_bus_dropped": self.event_bus.dropped_events,
             "frame_buffer_dropped": self.frame_buffer.dropped_frames,
         }
+        last_report = self.execution_controller.last_batch_report
         snap["lifecycle_state"] = self.state.lifecycle_state.value
         snap["intent_version"] = self.state.intent_version
+        snap["inference_budget_exhausted"] = self.inference_budget_exhausted
+        snap["inference_stop_reason"] = self._inference_stop_reason
+        snap["inference_failure_reason"] = self._inference_failure_reason
+        snap["session_calls"] = self.budget_limiter.session_calls
+        snap["session_budget_limit"] = self.budget_limiter.max_calls_per_session
+        snap["emergency_stopped"] = (
+            self._emergency_triggered or self.emergency_controller.is_stopped
+        )
+        snap["emergency_reason"] = (
+            self.emergency_controller.reason or self.state.emergency_stop_reason
+        )
+        snap["execution_uncertain_in_flight"] = self._execution_uncertain_in_flight
+        snap["worker_completed"] = self.execution_controller.worker_completed
+        snap["partial_execution"] = (
+            last_report.partial_execution if last_report is not None else False
+        )
+        snap["audit_log_path"] = (
+            str(self.audit_logger.log_path) if self.audit_logger.enabled else None
+        )
         return snap
