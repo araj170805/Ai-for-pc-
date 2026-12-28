@@ -65,6 +65,7 @@ class ActionType(StrEnum):
     PRESS_KEY = "press_key"
     SCROLL = "scroll"
     WAIT = "wait"
+    LAUNCH_APP = "launch_app"
 
 
 class WhisperDevice(StrEnum):
@@ -307,6 +308,12 @@ class AppSettings(BaseSettings):
         max_length=64,
         validation_alias="EXECUTION_EMERGENCY_HOTKEY",
     )
+    execution_batch_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0.5,
+        le=120.0,
+        validation_alias="EXECUTION_BATCH_TIMEOUT_SECONDS",
+    )
     allowed_actions: Annotated[tuple[ActionType, ...], NoDecode] = Field(
         default=(
             ActionType.CLICK,
@@ -315,6 +322,7 @@ class AppSettings(BaseSettings):
             ActionType.PRESS_KEY,
             ActionType.SCROLL,
             ActionType.WAIT,
+            ActionType.LAUNCH_APP,
         ),
         validation_alias="ALLOWED_ACTIONS",
     )

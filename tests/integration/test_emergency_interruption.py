@@ -104,8 +104,8 @@ async def test_new_instruction_mid_flight_cancels_or_invalidates_stale_inference
             frame_id=1,
             captured_at_monotonic=time.perf_counter(),
             captured_at_ns=time.perf_counter_ns(),
-            width=1920,
-            height=1080,
+            width=2000,
+            height=1000,
             monitor_index=1,
             change_score=100.0,
             image_hash="interrupt-frame",
@@ -121,7 +121,8 @@ async def test_new_instruction_mid_flight_cancels_or_invalidates_stale_inference
         await asyncio.sleep(0.1)
 
         assert orchestrator.state.intent_version == 2
-        assert executed_clicks == [(222, 222)]
+        # Resized 2000x1000 -> 1280x640 (scale=1.5625), so (222, 222) -> (347, 347).
+        assert executed_clicks == [(347, 347)]
         assert orchestrator.metrics.get_counter("stale_inference_count") >= 1
     finally:
         await orchestrator.stop()

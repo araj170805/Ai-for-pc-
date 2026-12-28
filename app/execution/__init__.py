@@ -13,6 +13,14 @@ from app.execution.coordinates import (
 )
 from app.execution.emergency import EmergencyStopController
 from app.execution.keyboard import KeyboardExecutor
+from app.execution.launcher import (
+    APPROVED_APP_REGISTRY,
+    AppLauncher,
+    AppLaunchLifecycleState,
+    AppLaunchResult,
+    AppRegistryEntry,
+    resolve_approved_executable,
+)
 from app.execution.mouse import (
     ExecutionBlockedError,
     ExecutionDispatchError,
@@ -22,7 +30,12 @@ from app.execution.results import BatchExecutionReport, ExecutionResult, Executi
 from app.execution.validator import ActionValidator, ValidationResult
 
 __all__ = [
+    "APPROVED_APP_REGISTRY",
     "ActionValidator",
+    "AppLaunchLifecycleState",
+    "AppLaunchResult",
+    "AppLauncher",
+    "AppRegistryEntry",
     "BatchExecutionReport",
     "ConfirmationCallback",
     "CoordinateMapper",
@@ -42,4 +55,5 @@ __all__ = [
     "WindowsMonitorDiscovery",
     "build_topology_snapshot",
     "discover_win32_monitors",
+    "resolve_approved_executable",
 ]

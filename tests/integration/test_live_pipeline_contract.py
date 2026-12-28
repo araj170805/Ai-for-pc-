@@ -150,6 +150,8 @@ async def test_live_demo_contract_notepad_confirms_executes_and_verifies_screen_
     prompts = iter(["y", "y", "ENABLE EXECUTION", "y"])
     outputs: list[str] = []
 
+    from app.perception.privacy import WindowTextObservation
+
     code = await cli_main.run_interactive_session(
         settings,
         enable_screen=True,
@@ -170,6 +172,14 @@ async def test_live_demo_contract_notepad_confirms_executes_and_verifies_screen_
             ),
         ),
         monitor_discovery=topo_discovery,
+        text_inspector=lambda: WindowTextObservation(
+            available=True,
+            text="Hello from SkyPilot" if visual_state["typed"] else "",
+            hwnd=1,
+            control_class="Edit",
+            reason="win32_control_text",
+            process_name="notepad.exe",
+        ),
     )
 
     assert code == 0

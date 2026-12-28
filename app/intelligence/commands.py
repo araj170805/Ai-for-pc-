@@ -8,6 +8,7 @@ local ``intent_version`` and ``created_at_monotonic``.
 
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from enum import StrEnum
@@ -15,6 +16,61 @@ from enum import StrEnum
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.core.config import ActionType
+
+_TARGET_PROCESS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bnotepad(?:\.exe)?\b", re.IGNORECASE), "notepad.exe"),
+    (
+        re.compile(r"\b(?:calculator|calc)(?:\.exe)?\b", re.IGNORECASE),
+        "calculatorapp.exe",
+    ),
+    (re.compile(r"\bwordpad(?:\.exe)?\b", re.IGNORECASE), "wordpad.exe"),
+    (
+        re.compile(r"\b(?:microsoft\s+edge|msedge|edge)(?:\.exe)?\b", re.IGNORECASE),
+        "msedge.exe",
+    ),
+    (
+        re.compile(r"\b(?:google\s+chrome|chrome)(?:\.exe)?\b", re.IGNORECASE),
+        "chrome.exe",
+    ),
+    (re.compile(r"\bfirefox(?:\.exe)?\b", re.IGNORECASE), "firefox.exe"),
+    (
+        re.compile(r"\b(?:mspaint|ms\s+paint|paint)(?:\.exe)?\b", re.IGNORECASE),
+        "mspaint.exe",
+    ),
+    (
+        re.compile(r"\b(?:file\s+explorer|explorer)(?:\.exe)?\b", re.IGNORECASE),
+        "explorer.exe",
+    ),
+    (
+        re.compile(r"\b(?:windows\s+terminal|terminal)(?:\.exe)?\b", re.IGNORECASE),
+        "windowsterminal.exe",
+    ),
+    (re.compile(r"\bpowershell(?:\.exe)?\b", re.IGNORECASE), "powershell.exe"),
+    (
+        re.compile(r"\b(?:command\s+prompt|cmd\.exe)\b", re.IGNORECASE),
+        "cmd.exe",
+    ),
+    (
+        re.compile(r"\b(?:vs\s*code|visual\s+studio\s+code)(?:\.exe)?\b", re.IGNORECASE),
+        "code.exe",
+    ),
+    (
+        re.compile(r"\bantigravity(?:\s+ide)?(?:\.exe)?\b", re.IGNORECASE),
+        "antigravity ide.exe",
+    ),
+)
+
+
+def extract_expected_target_process(instruction: str) -> str | None:
+    """Deterministically infer an expected target Windows process from an instruction."""
+    text = instruction.strip()
+    if not text:
+        return None
+    for pattern, process_name in _TARGET_PROCESS_PATTERNS:
+        if pattern.search(text):
+            return process_name
+    return None
+
 
 _ALLOWED_SINGLE_KEYS = frozenset(
     {
@@ -59,6 +115,31 @@ class ScrollDirection(StrEnum):
     DOWN = "down"
     LEFT = "left"
     RIGHT = "right"
+
+
+class AllowedAppId(StrEnum):
+    """Explicit allowlist of symbolic application identifiers for launch_app."""
+
+    CHROME = "chrome"
+    NOTEPAD = "notepad"
+    CALCULATOR = "calculator"
+
+
+_APPROVED_APP_IDS = frozenset(item.value for item in AllowedAppId)
+
+
+def validate_symbolic_app_id(raw_app_id: str | AllowedAppId) -> str:
+    """Validate and normalize a symbolic app identifier against the strict allowlist."""
+    val = raw_app_id.value if isinstance(raw_app_id, AllowedAppId) else str(raw_app_id)
+    cleaned = val.strip().lower()
+    if (
+        not cleaned
+        or any(ch.isspace() for ch in cleaned)
+        or any(ch in cleaned for ch in ("/", "\\", ":", '"', "'", "&", "|", ";", "."))
+        or cleaned not in _APPROVED_APP_IDS
+    ):
+        raise ValueError(f"Unsupported or unsafe app_id: {raw_app_id!r}")
+    return cleaned
 
 
 class BatchStatus(StrEnum):
@@ -113,6 +194,7 @@ def _validate_command_fields(
     scroll_direction: ScrollDirection | None,
     scroll_amount: int | None,
     wait_ms: int | None,
+    app_id: str | AllowedAppId | None,
 ) -> None:
     if action in (ActionType.CLICK, ActionType.DOUBLE_CLICK):
         has_xy = x is not None and y is not None
@@ -137,6 +219,11 @@ def _validate_command_fields(
     if action == ActionType.WAIT and wait_ms is None:
         raise ValueError("wait action requires bounded wait_ms (50..10000).")
 
+    if action == ActionType.LAUNCH_APP:
+        if app_id is None:
+            raise ValueError("launch_app action requires an approved symbolic app_id.")
+        validate_symbolic_app_id(app_id)
+
 
 class GeminiStructuredCommand(BaseModel):
     """Model-facing strict schema used for Gemini structured JSON generation."""
@@ -150,6 +237,7 @@ class GeminiStructuredCommand(BaseModel):
     scroll_direction: ScrollDirection | None = None
     scroll_amount: int | None = Field(default=None, ge=-5000, le=5000)
     wait_ms: int | None = Field(default=None, ge=50, le=10000)
+    app_id: AllowedAppId | None = None
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)
     reasoning_summary: str = Field(min_length=1, max_length=300)
 
@@ -165,6 +253,7 @@ class GeminiStructuredCommand(BaseModel):
             scroll_direction=self.scroll_direction,
             scroll_amount=self.scroll_amount,
             wait_ms=self.wait_ms,
+            app_id=self.app_id,
         )
         return self
 
@@ -201,6 +290,7 @@ class ComputerCommand(BaseModel):
     scroll_direction: ScrollDirection | None = None
     scroll_amount: int | None = Field(default=None, ge=-5000, le=5000)
     wait_ms: int | None = Field(default=None, ge=50, le=10000)
+    app_id: str | None = Field(default=None, max_length=32)
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     reason: str = Field(min_length=1, max_length=300)
     reasoning_summary: str = Field(min_length=1, max_length=300)
@@ -247,6 +337,7 @@ class ComputerCommand(BaseModel):
             scroll_direction=self.scroll_direction,
             scroll_amount=self.scroll_amount,
             wait_ms=self.wait_ms,
+            app_id=self.app_id,
         )
         if self.coordinates is not None and (
             self.x != self.coordinates.x or self.y != self.coordinates.y
@@ -278,6 +369,9 @@ class CommandBatch(BaseModel):
     commands: list[ComputerCommand] = Field(default_factory=list, max_length=10)
     explanation: str = Field(default="", max_length=500)
     thought_summary: str = Field(default="", max_length=500)
+    source_image_dimensions: tuple[int, int] | None = None
+    original_screen_dimensions: tuple[int, int] | None = None
+    expected_target_process: str | None = Field(default=None, max_length=128)
 
     @model_validator(mode="before")
     @classmethod
@@ -299,6 +393,9 @@ class CommandBatch(BaseModel):
         request_id: str,
         intent_version: int,
         created_at_monotonic: float | None = None,
+        source_image_dimensions: tuple[int, int] | None = None,
+        original_screen_dimensions: tuple[int, int] | None = None,
+        expected_target_process: str | None = None,
     ) -> CommandBatch:
         """Convert validated GeminiStructuredOutput into an authoritative CommandBatch."""
         stamp = time.perf_counter() if created_at_monotonic is None else created_at_monotonic
@@ -311,6 +408,7 @@ class CommandBatch(BaseModel):
                 scroll_direction=cmd.scroll_direction,
                 scroll_amount=cmd.scroll_amount,
                 wait_ms=cmd.wait_ms,
+                app_id=(cmd.app_id.value if cmd.app_id is not None else None),
                 confidence=cmd.confidence,
                 reasoning_summary=cmd.reasoning_summary,
                 intent_version=intent_version,
@@ -324,4 +422,7 @@ class CommandBatch(BaseModel):
             status=output.status,
             commands=commands,
             explanation=output.explanation,
+            source_image_dimensions=source_image_dimensions,
+            original_screen_dimensions=original_screen_dimensions,
+            expected_target_process=expected_target_process,
         )

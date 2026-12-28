@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import math
 import sys
 import threading
 import time
@@ -35,6 +36,7 @@ from app.execution.coordinates import (
     build_topology_snapshot,
 )
 from app.execution.emergency import EmergencyStopController
+from app.execution.results import VerificationStatus
 from app.intelligence.commands import CommandBatch, ComputerCommand, Coordinates, ScrollDirection
 from app.intelligence.gemini import GeminiClient
 from app.intelligence.intent import IntentManager
@@ -48,7 +50,7 @@ from app.perception.audio import (
     list_input_devices,
     resolve_input_device,
 )
-from app.perception.privacy import ForegroundWindowInfo, PrivacyGate
+from app.perception.privacy import ForegroundWindowInfo, PrivacyGate, WindowTextObservation
 from app.perception.screen import ScreenCaptureError, ScreenObserver
 from pydantic import SecretStr
 
@@ -933,6 +935,8 @@ def build_interactive_confirmation_handler(
                 details.append(f"scroll={command.scroll_direction.value}:{command.scroll_amount}")
             if command.wait_ms is not None:
                 details.append(f"wait_ms={command.wait_ms}")
+            if command.app_id is not None:
+                details.append(f"app_id={command.app_id!r}")
             safe_reason = redact_text(command.reasoning_summary, secrets=secrets)
             output_fn(
                 "\n[PROPOSED ACTION] "
@@ -970,11 +974,17 @@ async def run_interactive_session(
     emergency_controller: EmergencyStopController | None = None,
     privacy_gate: PrivacyGate | None = None,
     monitor_discovery: WindowsMonitorDiscovery | None = None,
+    text_inspector: Callable[[], WindowTextObservation] | None = None,
     mss_factory: Callable[[], Any] | None = None,
     gemini_client_factory: Callable[[str, float], Any] | None = None,
     pyautogui_factory: Callable[[], Any] | None = None,
 ) -> int:
     """Run SkyPilot AI interactively using the existing Orchestrator with safe defaults."""
+    if duration_seconds is not None and (
+        not math.isfinite(duration_seconds) or duration_seconds <= 0.0
+    ):
+        raise ConfigurationError("duration_seconds must be a finite number greater than 0.")
+
     settings, screen_active = resolve_interactive_settings(
         base_settings,
         enable_screen=enable_screen,
@@ -1028,6 +1038,7 @@ async def run_interactive_session(
         enable_screen_loop=screen_active,
         privacy_gate=privacy_gate,
         monitor_discovery=monitor_discovery or WindowsMonitorDiscovery(),
+        text_inspector=text_inspector,
     )
     orchestrator.emergency_controller.register_trigger_callback(
         lambda _reason: confirm_cancel_event.set()
@@ -1060,10 +1071,11 @@ async def run_interactive_session(
     pre_exec_frame_id: int | None = None
     pre_exec_frame_hash: str | None = None
     outcome_verified: bool | None = None
+    verify_status: VerificationStatus | None = None
     exec_done_event = asyncio.Event()
 
     async def _watch_events() -> None:
-        nonlocal pre_exec_frame_id, pre_exec_frame_hash, outcome_verified
+        nonlocal pre_exec_frame_id, pre_exec_frame_hash, outcome_verified, verify_status
         while not orchestrator._stop_event.is_set():
             try:
                 event = await asyncio.wait_for(orchestrator.event_bus.get(), timeout=0.25)
@@ -1082,11 +1094,17 @@ async def run_interactive_session(
                 intent_v = payload.get("intent_version")
                 output_fn(f"[LISTEN] Voice transcript accepted (intent_v={intent_v}).")
             elif event.event_type == EventType.INFERENCE_COMPLETED.value:
+                batch_status = str(payload.get("status") or "")
+                cmd_count = int(payload.get("command_count", 0))
+                explanation = str(payload.get("explanation") or "").strip()
                 output_fn(
                     f"[INFER] batch intent_v={payload.get('intent_version')} "
-                    f"status={payload.get('status')} commands={payload.get('command_count')}"
+                    f"status={batch_status} commands={cmd_count}"
                 )
-                if int(payload.get("command_count", 0)) == 0:
+                if (batch_status != "ready" or cmd_count == 0) and explanation:
+                    safe_expl = redact_text(explanation, secrets=settings.secret_values())
+                    output_fn(f"[INFER] explanation={safe_expl}")
+                if cmd_count == 0:
                     exec_done_event.set()
             elif event.event_type == EventType.INFERENCE_BUDGET_EXHAUSTED.value:
                 reason = payload.get("failure_reason")
@@ -1101,41 +1119,118 @@ async def run_interactive_session(
                 ):
                     exec_done_event.set()
             elif event.event_type == EventType.COMMAND_EXECUTION_STARTED.value:
-                latest = orchestrator.state.latest_screen_frame
-                if latest is not None:
-                    pre_exec_frame_id = latest.frame_id
-                    pre_exec_frame_hash = latest.image_hash
+                actions_list = payload.get("actions") or []
+                if len(actions_list) > 1:
+                    output_fn(
+                        f"[PROPOSED BATCH] intent_v={payload.get('intent_version')} "
+                        f"count={len(actions_list)} actions={', '.join(actions_list)}"
+                    )
+                if payload.get("pre_exec_frame_id") is not None:
+                    pre_exec_frame_id = payload.get("pre_exec_frame_id")
+                    pre_exec_frame_hash = payload.get("pre_exec_frame_hash")
+                else:
+                    latest = orchestrator.state.latest_screen_frame
+                    if latest is not None:
+                        pre_exec_frame_id = latest.frame_id
+                        pre_exec_frame_hash = latest.image_hash
             elif event.event_type == EventType.COMMAND_EXECUTION_COMPLETED.value:
                 executed = int(payload.get("executed", 0))
-                output_fn(
+                stop_reason = payload.get("stop_reason")
+                summary_line_exec = (
                     f"[EXECUTE] executed={executed}, dry_run={payload.get('dry_run', 0)}, "
                     f"rejected={payload.get('rejected', 0)}, failed={payload.get('failed', 0)}, "
                     f"stale={payload.get('stale', 0)}"
                 )
+                if stop_reason:
+                    safe_stop = redact_text(str(stop_reason), secrets=settings.secret_values())
+                    summary_line_exec += f", stop_reason={safe_stop}"
+                output_fn(summary_line_exec)
+                for item in payload.get("rejected_details") or []:
+                    if isinstance(item, dict):
+                        safe_item_reason = redact_text(
+                            str(item.get("reason") or "rejected"),
+                            secrets=settings.secret_values(),
+                        )
+                        safe_stop_reason = redact_text(
+                            str(stop_reason or safe_item_reason),
+                            secrets=settings.secret_values(),
+                        )
+                        output_fn(
+                            f"[EXECUTE REJECTED] index={item.get('index')} "
+                            f"action={item.get('action')} "
+                            f"reason={safe_item_reason} | "
+                            f"batch_stop_reason={safe_stop_reason}"
+                        )
+                if payload.get("launch_process_verified") is not None:
+                    output_fn(
+                        f"[LAUNCH] process_verified={payload.get('launch_process_verified')} "
+                        f"foreground_verified={payload.get('launch_foreground_verified')}"
+                    )
                 if executed > 0 and screen_active:
-                    changed, post_frame = await orchestrator.verify_screen_change_since(
-                        previous_frame_id=pre_exec_frame_id,
-                        previous_image_hash=pre_exec_frame_hash,
+                    baseline_fid = payload.get("baseline_frame_id")
+                    if baseline_fid is None:
+                        baseline_fid = pre_exec_frame_id
+                    baseline_hash = payload.get("pre_exec_frame_hash") or pre_exec_frame_hash
+                    final_completed_at = payload.get("final_completed_at_monotonic")
+                    expected_typed = payload.get("expected_typed_text")
+                    expected_target = payload.get("expected_target_process")
+
+                    verify_res = await orchestrator.verify_action_outcome(
+                        previous_frame_id=baseline_fid,
+                        previous_image_hash=baseline_hash,
+                        min_captured_at_monotonic=final_completed_at,
+                        expected_typed_text=expected_typed,
+                        expected_target_process=expected_target,
+                        launch_process_verified=payload.get("launch_process_verified"),
+                        launch_foreground_verified=payload.get("launch_foreground_verified"),
                         timeout_seconds=1.5,
                     )
-                    outcome_verified = changed
+                    verify_status = verify_res.status
+                    outcome_verified = verify_res.is_verified
                     orchestrator.record_outcome_verification(
-                        verified=changed,
+                        verified=verify_res.is_verified,
                         intent_version=payload.get("intent_version"),
-                        frame_id=post_frame.frame_id if post_frame is not None else None,
+                        frame_id=verify_res.frame_id,
+                        verification_result=verify_res,
                     )
-                    if changed and post_frame is not None:
+                    if verify_res.status == VerificationStatus.CONTENT_VERIFIED:
                         output_fn(
-                            f"[VERIFY] Post-execution screen change observed "
-                            f"(frame_id={post_frame.frame_id})."
+                            "[VERIFY] Outcome content verified "
+                            f"(status={verify_res.status.value}, frame_id={verify_res.frame_id})."
+                        )
+                    elif verify_res.status == VerificationStatus.SCREEN_CHANGED:
+                        if verify_res.expected_content_requested:
+                            output_fn(
+                                "[VERIFY] Screen changed, but typed text could not be verified "
+                                f"(status={verify_res.status.value}, "
+                                f"outcome_verified={outcome_verified}, "
+                                f"frame_id={verify_res.frame_id})."
+                            )
+                        else:
+                            output_fn(
+                                "[VERIFY] Post-execution screen change observed "
+                                f"(status={verify_res.status.value}, "
+                                f"frame_id={verify_res.frame_id})."
+                            )
+                    elif verify_res.status == VerificationStatus.CONTENT_MISMATCH:
+                        output_fn(
+                            "[VERIFY] Expected content mismatch in target control "
+                            f"(status={verify_res.status.value}, frame_id={verify_res.frame_id})."
+                        )
+                    elif verify_res.status == VerificationStatus.FAILED:
+                        output_fn(
+                            "[VERIFY] Target verification failed "
+                            f"(status={verify_res.status.value}, reason={verify_res.reason})."
                         )
                     else:
                         output_fn(
-                            "[VERIFY] No post-execution screen change observed within window."
+                            "[VERIFY] No fresh post-execution verification evidence observed "
+                            f"(status={verify_res.status.value})."
                         )
                 exec_done_event.set()
             elif event.event_type == EventType.COMMAND_EXECUTION_CANCELLED.value:
                 outcome_verified = False
+                verify_status = VerificationStatus.FAILED
                 output_fn(
                     f"[EXECUTE CANCELLED] executed={payload.get('executed', 0)}, "
                     f"cancelled={payload.get('cancelled', 0)}, "
@@ -1180,24 +1275,32 @@ async def run_interactive_session(
                     f"process_sr={settings.audio_sample_rate}Hz)"
                 )
 
-        if instruction is not None and instruction.strip():
+        has_initial_instruction = instruction is not None and bool(instruction.strip())
+        session_deadline = (
+            time.perf_counter() + duration_seconds if duration_seconds is not None else None
+        )
+
+        if has_initial_instruction:
+            assert instruction is not None
             if screen_active and orchestrator.state.latest_screen_frame is None:
+                frame_wait_timeout = (
+                    min(2.0, max(0.05, session_deadline - time.perf_counter()))
+                    if session_deadline is not None
+                    else 2.0
+                )
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(
                         orchestrator.state.frame_updated_event.wait(),
-                        timeout=2.0,
+                        timeout=frame_wait_timeout,
                     )
             await orchestrator.submit_instruction(instruction.strip(), source="cli")
-            if duration_seconds is None and settings.ai_enabled:
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(exec_done_event.wait(), timeout=10.0)
-        elif duration_seconds is not None:
+
+        async def _wait_for_session_signal(timeout_seconds: float | None) -> None:
             stop_wait = asyncio.create_task(
                 orchestrator._stop_event.wait(),
                 name="interactive-wait-stop",
             )
             watched: list[asyncio.Task[Any]] = [stop_wait]
-            done_wait: asyncio.Task[Any] | None = None
             if settings.ai_enabled:
                 done_wait = asyncio.create_task(
                     exec_done_event.wait(),
@@ -1207,7 +1310,7 @@ async def run_interactive_session(
             try:
                 _, pending = await asyncio.wait(
                     watched,
-                    timeout=duration_seconds,
+                    timeout=timeout_seconds,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 for p in pending:
@@ -1221,6 +1324,11 @@ async def run_interactive_session(
                 await asyncio.gather(*watched, return_exceptions=True)
                 raise
 
+        if duration_seconds is not None:
+            assert session_deadline is not None
+            remaining_seconds = max(0.0, session_deadline - time.perf_counter())
+            await _wait_for_session_signal(remaining_seconds)
+
             if (
                 settings.audio_enabled
                 and not orchestrator._stop_event.is_set()
@@ -1229,31 +1337,12 @@ async def run_interactive_session(
                 has_intent = await orchestrator.stop_audio_capture(drain_timeout_seconds=10.0)
                 if has_intent and settings.ai_enabled and not exec_done_event.is_set():
                     tail_timeout = max(settings.ai_request_timeout_seconds + 15.0, 20.0)
-                    stop_tail = asyncio.create_task(
-                        orchestrator._stop_event.wait(),
-                        name="interactive-tail-stop",
-                    )
-                    done_tail = asyncio.create_task(
-                        exec_done_event.wait(),
-                        name="interactive-tail-done",
-                    )
-                    try:
-                        _, pending_tail = await asyncio.wait(
-                            [stop_tail, done_tail],
-                            timeout=tail_timeout,
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                        for p in pending_tail:
-                            p.cancel()
-                        if pending_tail:
-                            await asyncio.gather(*pending_tail, return_exceptions=True)
-                    except BaseException:
-                        for t in (stop_tail, done_tail):
-                            if not t.done():
-                                t.cancel()
-                        await asyncio.gather(stop_tail, done_tail, return_exceptions=True)
-                        raise
-        else:
+                    await _wait_for_session_signal(tail_timeout)
+        elif has_initial_instruction and settings.ai_enabled:
+            margin_seconds = min(10.0, max(0.5, settings.ai_request_timeout_seconds * 0.5))
+            completion_timeout = settings.ai_request_timeout_seconds + margin_seconds
+            await _wait_for_session_signal(completion_timeout)
+        elif not has_initial_instruction:
             output_fn("Interactive session active. Press Ctrl+C to stop.")
             await orchestrator._stop_event.wait()
     finally:
@@ -1266,6 +1355,7 @@ async def run_interactive_session(
 
     summary = orchestrator.snapshot_metrics()
     failure_reason = summary.get("inference_failure_reason")
+    last_infer_status = summary.get("last_inference_status")
     infer_status = summary.get("inference_stop_reason") or (
         "idle" if summary.get("session_calls", 0) == 0 and failure_reason is None else "ok"
     )
@@ -1273,10 +1363,18 @@ async def run_interactive_session(
         "Interactive summary: "
         f"state={summary.get('lifecycle_state')} | "
         f"intent_v={summary.get('intent_version')} | "
-        f"outcome_verified={outcome_verified} | "
-        f"infer_budget={summary.get('session_calls')}/{summary.get('session_budget_limit')} | "
-        f"infer_status={infer_status} | "
-        f"emergency_stopped={summary.get('emergency_stopped')} | "
+        f"outcome_verified={outcome_verified}"
+    )
+    if verify_status is not None:
+        summary_line += f" | verify_status={verify_status.value}"
+    summary_line += (
+        f" | infer_budget={summary.get('session_calls')}/{summary.get('session_budget_limit')} | "
+        f"infer_status={infer_status}"
+    )
+    if last_infer_status:
+        summary_line += f" | last_infer={last_infer_status}"
+    summary_line += (
+        f" | emergency_stopped={summary.get('emergency_stopped')} | "
         f"partial_exec={summary.get('partial_execution')} | "
         f"uncertain_worker={summary.get('execution_uncertain_in_flight')}"
     )
@@ -1422,6 +1520,13 @@ async def run_mock_demo(
         pyautogui_factory=_MockGUI,
         privacy_gate=privacy,
         monitor_discovery=topo_discovery,
+        text_inspector=lambda: WindowTextObservation(
+            available=True,
+            text="Hello from SkyPilot" if visual_state["typed"] else "",
+            hwnd=1,
+            control_class="Edit",
+            reason="mock_control_text",
+        ),
     )
 
 

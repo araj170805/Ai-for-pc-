@@ -109,6 +109,7 @@ class KeyboardExecutor:
         emergency_stopped: bool = False,
         confirmed: bool = False,
         dry_run: bool = False,
+        validation_now: float | None = None,
     ) -> None:
         """Validate and dispatch a keyboard command on the automation worker."""
         if command.action not in self.SUPPORTED_ACTIONS:
@@ -119,6 +120,7 @@ class KeyboardExecutor:
             current_intent_version=current_intent_version,
             screen_dimensions=screen_dimensions,
             emergency_stopped=emergency_stopped,
+            now=validation_now,
             confirmed=confirmed,
             dry_run=dry_run,
         )

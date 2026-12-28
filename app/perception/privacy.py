@@ -14,11 +14,46 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from app.core.config import AppSettings
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _DESKTOP_READOBJECTS = 0x0001
+_WM_GETTEXT = 0x000D
+_WM_GETTEXTLENGTH = 0x000E
+_SMTO_ABORTIFHUNG = 0x0002
+_GA_ROOT = 2
+
+_TARGET_PROCESS_ALIASES: dict[str, frozenset[str]] = {
+    "calc.exe": frozenset({"calc.exe", "calculatorapp.exe"}),
+    "calculatorapp.exe": frozenset({"calc.exe", "calculatorapp.exe"}),
+    "wt.exe": frozenset({"wt.exe", "windowsterminal.exe"}),
+    "windowsterminal.exe": frozenset({"wt.exe", "windowsterminal.exe"}),
+}
+
+
+def normalize_process_name(name: str | None) -> str:
+    """Normalize a Windows executable/process identifier for comparison."""
+    cleaned = (name or "").strip().lower()
+    if not cleaned:
+        return ""
+    if cleaned.endswith(".exe"):
+        return cleaned
+    return f"{cleaned}.exe"
+
+
+def target_process_matches(expected: str | None, actual: str | None) -> bool:
+    """Return True when the inspected foreground process matches ``expected``."""
+    norm_expected = normalize_process_name(expected)
+    if not norm_expected:
+        return True
+    norm_actual = normalize_process_name(actual)
+    if not norm_actual:
+        return False
+    aliases = _TARGET_PROCESS_ALIASES.get(norm_expected, frozenset({norm_expected}))
+    return norm_actual in aliases
+
 
 DEFAULT_BLOCKED_PROCESSES: tuple[str, ...] = (
     "1password.exe",
@@ -95,42 +130,12 @@ class PrivacyDecision:
     is_uncertain: bool = False
 
 
-def inspect_win32_foreground_window() -> ForegroundWindowInfo:
-    """Inspect active Windows 11 foreground window, process name, and secure desktop."""
-    if sys.platform != "win32":
-        return ForegroundWindowInfo(
-            is_available=False,
-            error_reason="non_windows_platform",
-        )
-
-    windll = getattr(ctypes, "windll", None)
-    if windll is None:
-        return ForegroundWindowInfo(
-            is_available=False,
-            error_reason="win32_ctypes_unavailable",
-        )
-
-    user32 = windll.user32
-    kernel32 = windll.kernel32
-
-    # Detect UAC / Winlogon secure desktop via OpenInputDesktop.
-    try:
-        hdesk = user32.OpenInputDesktop(0, False, _DESKTOP_READOBJECTS)
-        if not hdesk:
-            return ForegroundWindowInfo(
-                is_secure_desktop=True,
-                is_available=False,
-                error_reason="secure_desktop_active",
-            )
-        user32.CloseDesktop(hdesk)
-    except Exception:
-        return ForegroundWindowInfo(
-            is_secure_desktop=True,
-            is_available=False,
-            error_reason="input_desktop_probe_failed",
-        )
-
-    hwnd = int(user32.GetForegroundWindow() or 0)
+def _inspect_win32_hwnd(
+    hwnd: int,
+    user32: Any,
+    kernel32: Any,
+) -> ForegroundWindowInfo:
+    """Resolve title, PID, and process name for a validated non-zero Win32 HWND."""
     if hwnd == 0:
         return ForegroundWindowInfo(
             hwnd=0,
@@ -182,6 +187,226 @@ def inspect_win32_foreground_window() -> ForegroundWindowInfo:
         pid=pid,
         is_secure_desktop=False,
         is_available=True,
+    )
+
+
+def inspect_win32_foreground_window() -> ForegroundWindowInfo:
+    """Inspect active Windows 11 foreground window, process name, and secure desktop."""
+    if sys.platform != "win32":
+        return ForegroundWindowInfo(
+            is_available=False,
+            error_reason="non_windows_platform",
+        )
+
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return ForegroundWindowInfo(
+            is_available=False,
+            error_reason="win32_ctypes_unavailable",
+        )
+
+    user32 = windll.user32
+    kernel32 = windll.kernel32
+
+    # Detect UAC / Winlogon secure desktop via OpenInputDesktop.
+    try:
+        hdesk = user32.OpenInputDesktop(0, False, _DESKTOP_READOBJECTS)
+        if not hdesk:
+            return ForegroundWindowInfo(
+                is_secure_desktop=True,
+                is_available=False,
+                error_reason="secure_desktop_active",
+            )
+        user32.CloseDesktop(hdesk)
+    except Exception:
+        return ForegroundWindowInfo(
+            is_secure_desktop=True,
+            is_available=False,
+            error_reason="input_desktop_probe_failed",
+        )
+
+    hwnd = int(user32.GetForegroundWindow() or 0)
+    return _inspect_win32_hwnd(hwnd, user32, kernel32)
+
+
+def inspect_win32_window_at_point(x: int, y: int) -> ForegroundWindowInfo:
+    """Inspect the top-level root Windows 11 window located at physical screen (x, y)."""
+    if sys.platform != "win32":
+        return ForegroundWindowInfo(
+            is_available=False,
+            error_reason="non_windows_platform",
+        )
+
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return ForegroundWindowInfo(
+            is_available=False,
+            error_reason="win32_ctypes_unavailable",
+        )
+
+    user32 = windll.user32
+    kernel32 = windll.kernel32
+
+    try:
+        hdesk = user32.OpenInputDesktop(0, False, _DESKTOP_READOBJECTS)
+        if not hdesk:
+            return ForegroundWindowInfo(
+                is_secure_desktop=True,
+                is_available=False,
+                error_reason="secure_desktop_active",
+            )
+        user32.CloseDesktop(hdesk)
+    except Exception:
+        return ForegroundWindowInfo(
+            is_secure_desktop=True,
+            is_available=False,
+            error_reason="input_desktop_probe_failed",
+        )
+
+    child_hwnd = int(user32.WindowFromPoint(wt.POINT(int(x), int(y))) or 0)
+    if child_hwnd == 0:
+        return ForegroundWindowInfo(
+            hwnd=0,
+            is_available=False,
+            error_reason="no_window_at_point",
+        )
+    root_hwnd = int(user32.GetAncestor(child_hwnd, _GA_ROOT) or 0)
+    return _inspect_win32_hwnd(root_hwnd or child_hwnd, user32, kernel32)
+
+
+@dataclass(frozen=True, slots=True)
+class WindowTextObservation:
+    """In-memory text observation from an accessible Windows edit control."""
+
+    available: bool
+    text: str = ""
+    hwnd: int = 0
+    control_class: str = ""
+    reason: str = "ok"
+    process_name: str = ""
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("flags", wt.DWORD),
+        ("hwndActive", wt.HWND),
+        ("hwndFocus", wt.HWND),
+        ("hwndCapture", wt.HWND),
+        ("hwndMenuOwner", wt.HWND),
+        ("hwndMoveSize", wt.HWND),
+        ("hwndCaret", wt.HWND),
+        ("rcCaret", wt.RECT),
+    ]
+
+
+def inspect_win32_foreground_text(
+    *,
+    expected_hwnd: int | None = None,
+    timeout_ms: int = 150,
+    max_chars: int = 4096,
+) -> WindowTextObservation:
+    """Read accessible edit-control text locally in memory without external uploads."""
+    if sys.platform != "win32":
+        return WindowTextObservation(available=False, reason="non_windows_platform")
+
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return WindowTextObservation(available=False, reason="win32_ctypes_unavailable")
+
+    user32 = windll.user32
+    fg_info = inspect_win32_foreground_window()
+    if fg_info.is_secure_desktop or not fg_info.is_available or fg_info.hwnd <= 0:
+        return WindowTextObservation(
+            available=False,
+            reason=fg_info.error_reason or "foreground_unavailable",
+        )
+    if expected_hwnd is not None and expected_hwnd > 0 and fg_info.hwnd != expected_hwnd:
+        return WindowTextObservation(
+            available=False,
+            hwnd=fg_info.hwnd,
+            reason="foreground_hwnd_mismatch",
+            process_name=fg_info.process_name,
+        )
+
+    def _class_name(hwnd: int) -> str:
+        buf = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, buf, 128)
+        return buf.value.strip()
+
+    def _read_control_text(target_hwnd: int) -> str | None:
+        res_len = wt.DWORD(0)
+        ok_len = user32.SendMessageTimeoutW(
+            target_hwnd,
+            _WM_GETTEXTLENGTH,
+            0,
+            0,
+            _SMTO_ABORTIFHUNG,
+            timeout_ms,
+            ctypes.byref(res_len),
+        )
+        if not ok_len:
+            return None
+        char_count = min(int(res_len.value), max_chars)
+        if char_count <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(char_count + 1)
+        copied = wt.DWORD(0)
+        ok_txt = user32.SendMessageTimeoutW(
+            target_hwnd,
+            _WM_GETTEXT,
+            char_count + 1,
+            ctypes.byref(buf),
+            _SMTO_ABORTIFHUNG,
+            timeout_ms,
+            ctypes.byref(copied),
+        )
+        if not ok_txt:
+            return None
+        return buf.value
+
+    candidates: list[int] = []
+    tid = int(user32.GetWindowThreadProcessId(fg_info.hwnd, None) or 0)
+    if tid > 0:
+        gti = _GUITHREADINFO()
+        gti.cbSize = ctypes.sizeof(_GUITHREADINFO)
+        if user32.GetGUIThreadInfo(tid, ctypes.byref(gti)) and gti.hwndFocus:
+            candidates.append(int(gti.hwndFocus))
+
+    child_hwnds: list[int] = []
+    enum_proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def _enum_child(chwnd: int, _lparam: int) -> bool:
+        cls = _class_name(int(chwnd)).lower()
+        if any(tok in cls for tok in ("edit", "richedit", "scintilla")):
+            child_hwnds.append(int(chwnd))
+        return True
+
+    user32.EnumChildWindows(fg_info.hwnd, enum_proc(_enum_child), 0)
+    for ch in child_hwnds:
+        if ch not in candidates:
+            candidates.append(ch)
+
+    for target in candidates:
+        cls = _class_name(target)
+        if not any(tok in cls.lower() for tok in ("edit", "richedit", "scintilla")):
+            continue
+        txt = _read_control_text(target)
+        if txt is not None:
+            return WindowTextObservation(
+                available=True,
+                text=txt,
+                hwnd=fg_info.hwnd,
+                control_class=cls,
+                reason="win32_control_text",
+                process_name=fg_info.process_name,
+            )
+
+    return WindowTextObservation(
+        available=False,
+        hwnd=fg_info.hwnd,
+        reason="accessible_text_control_unavailable",
+        process_name=fg_info.process_name,
     )
 
 

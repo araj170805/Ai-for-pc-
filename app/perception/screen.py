@@ -260,9 +260,15 @@ class ScreenObserver:
                 self._sct = None
                 self._active_monitor = None
                 self._initialized = False
+                self._prev_gray_small = None
+                self._prev_gray_hash = None
+                self._prev_frame_size = None
         else:
             self._active_monitor = None
             self._initialized = False
+            self._prev_gray_small = None
+            self._prev_gray_hash = None
+            self._prev_frame_size = None
 
     async def initialize(self) -> MonitorInfo:
         """Initialize MSS capture and validate the configured monitor on the worker thread."""
@@ -316,7 +322,12 @@ class ScreenObserver:
             )
         if not ok:
             raise ScreenCaptureError(f"OpenCV failed to encode frame as {self._encode_format}.")
-        return encoded.tobytes()
+        raw_bytes = encoded.tobytes()
+        if not raw_bytes:
+            raise ScreenCaptureError(
+                f"OpenCV produced empty image buffer for {self._encode_format}."
+            )
+        return raw_bytes
 
     def _grab_and_process_on_worker(self, *, force_encode: bool = False) -> ScreenFrame:
         if not self._initialized or self._sct is None or self._active_monitor is None:
@@ -413,6 +424,17 @@ class ScreenObserver:
         height, width = int(frame_bgra.shape[0]), int(frame_bgra.shape[1])
         if height <= 0 or width <= 0:
             raise ScreenCaptureError(f"Screen grab returned empty dimensions {width}x{height}.")
+
+        if (width, height) != (self._active_monitor.width, self._active_monitor.height):
+            self._active_monitor = MonitorInfo(
+                index=self._active_monitor.index,
+                left=self._active_monitor.left,
+                top=self._active_monitor.top,
+                width=width,
+                height=height,
+            )
+            if self.metrics is not None:
+                self.metrics.increment("screen_resolution_changes")
 
         gray = convert_bgra_to_grayscale(frame_bgra)
         gray_small = downsample_grayscale(gray, max_width=self._diff_max_width)

@@ -581,3 +581,213 @@ def test_gemini_response_schema_omits_unsupported_additional_properties() -> Non
     assert _has_key(dumped, "additionalProperties") is False
     assert "status" in dumped["properties"]
     assert "commands" in dumped["properties"]
+
+
+@pytest.mark.unit
+async def test_image_diagnostics_prompt_coordinate_space_and_signature_reset(
+    caplog: pytest.LogCaptureFixture,
+    sample_png_bytes: bytes,
+) -> None:
+    """GeminiClient records safe image diagnostics, prompt scale, and resets on close()."""
+    import logging
+
+    secret = "AIzaSyDiagSecretMustNeverLog123456"
+    settings = _ai_settings(
+        gemini_api_key=secret,
+        ai_max_image_dimension=1000,
+        ai_image_jpeg_quality=70,
+    )
+    limiter = SessionBudgetLimiter(
+        max_calls_per_minute=10,
+        max_calls_per_session=10,
+        min_request_interval_seconds=0.0,
+    )
+    fake_sdk = _FakeSDKClient(
+        lambda n, kw: type(
+            "_Resp",
+            (),
+            {
+                "text": json.dumps({"status": "no_op", "explanation": "ok", "commands": []}),
+                "parsed": None,
+                "usage_metadata": _FakeUsage(),
+            },
+        )()
+    )
+    logger = logging.getLogger("test.gemini.diag")
+    caplog.set_level(logging.INFO, logger="test.gemini.diag")
+    client = GeminiClient(
+        settings=settings,
+        budget_limiter=limiter,
+        logger=logger,
+        client_factory=lambda *a: fake_sdk,
+    )
+    frame = _fresh_frame(sample_png_bytes, frame_id=7, image_hash="diag-hash")
+    intent = ActiveIntent(version=1, instruction="Check screen", created_at_monotonic=1.0)
+
+    resp = await client.infer_actions(frame=frame, intent=intent)
+    diag = resp.image_diagnostics
+    assert diag["request_id"] == resp.request_id
+    assert diag["frame_id"] == 7
+    assert diag["monitor_index"] == 1
+    assert diag["original_dimensions"] == "2000x1000"
+    assert diag["resized_dimensions"] == "1000x500"
+    assert diag["image_format"] == "jpeg"
+    assert diag["encoded_bytes"] > 0
+    assert diag["frame_age_ms"] >= 0.0
+    assert diag["preprocessing_ms"] >= 0.0
+
+    sent_prompt = str(fake_sdk.models_impl.calls[0]["contents"][1])
+    assert "Original screen resolution: 2000x1000" in sent_prompt
+    assert "Attached image resolution: 1000x500" in sent_prompt
+    assert "attached image pixel space (0 <= x < 1000, 0 <= y < 500)" in sent_prompt
+    assert resp.batch.source_image_dimensions == (1000, 500)
+    assert resp.batch.original_screen_dimensions == (2000, 1000)
+    assert secret not in caplog.text
+    assert "request_id=" in caplog.text
+
+    await client.close()
+    assert client._last_uploaded_signature is None
+
+
+def _assert_schema_ordering_consistent(node: object) -> None:
+    """Assert every dict schema node keeps property_ordering aligned with existing properties."""
+    if isinstance(node, dict):
+        props = node.get("properties")
+        if isinstance(props, dict):
+            for order_key in ("property_ordering", "propertyOrdering"):
+                ordering = node.get(order_key)
+                if ordering is not None:
+                    assert isinstance(ordering, list)
+                    assert all(field in props for field in ordering), (
+                        f"{order_key} contains field(s) missing from properties: "
+                        f"{[f for f in ordering if f not in props]}"
+                    )
+        for val in node.values():
+            _assert_schema_ordering_consistent(val)
+    elif isinstance(node, list):
+        for item in node:
+            _assert_schema_ordering_consistent(item)
+
+
+@pytest.mark.unit
+async def test_gemini_schema_and_system_instruction_sync_with_allowed_actions(
+    sample_png_bytes: bytes,
+) -> None:
+    """Gemini system instruction and response schema must match configured allowed_actions."""
+    settings_no_wait = _ai_settings(
+        allowed_actions=(ActionType.CLICK, ActionType.TYPE, ActionType.PRESS_KEY),
+    )
+    limiter = SessionBudgetLimiter(
+        max_calls_per_minute=10,
+        max_calls_per_session=10,
+        min_request_interval_seconds=0.0,
+    )
+    fake_sdk = _FakeSDKClient(
+        lambda n, kw: type(
+            "_Resp",
+            (),
+            {
+                "text": json.dumps({"status": "no_op", "explanation": "ok", "commands": []}),
+                "parsed": None,
+                "usage_metadata": _FakeUsage(),
+            },
+        )()
+    )
+    client = GeminiClient(
+        settings=settings_no_wait,
+        budget_limiter=limiter,
+        client_factory=lambda *a: fake_sdk,
+    )
+    await client.infer_actions(
+        frame=_fresh_frame(sample_png_bytes, frame_id=1),
+        intent=ActiveIntent(version=1, instruction="Click ok", created_at_monotonic=1.0),
+    )
+    sent_config = fake_sdk.models_impl.calls[0]["config"]
+    sys_text = str(sent_config.system_instruction)
+    assert "click, type, press_key" in sys_text
+    assert "wait" not in sys_text
+    assert "launch_app" not in sys_text
+
+    schema_dump = sent_config.response_schema.model_dump(exclude_none=True)
+    _assert_schema_ordering_consistent(schema_dump)
+    cmd_node = schema_dump["properties"]["commands"]["items"]
+    cmd_props = cmd_node["properties"]
+    assert cmd_props["action"]["enum"] == ["click", "type", "press_key"]
+    assert "wait_ms" not in cmd_props
+    assert "app_id" not in cmd_props
+    assert "wait_ms" not in cmd_node["property_ordering"]
+    assert "app_id" not in cmd_node["property_ordering"]
+    assert cmd_node["required"] == ["action", "reasoning_summary"]
+    assert cmd_node["property_ordering"] == [
+        "action",
+        "coordinates",
+        "text",
+        "key",
+        "scroll_direction",
+        "scroll_amount",
+        "confidence",
+        "reasoning_summary",
+    ]
+    await client.close()
+
+    # With launch_app enabled (and wait omitted), app_id nullable enum stays & wait_ms pruned.
+    settings_launch = _ai_settings(
+        allowed_actions=(
+            ActionType.CLICK,
+            ActionType.DOUBLE_CLICK,
+            ActionType.TYPE,
+            ActionType.PRESS_KEY,
+            ActionType.SCROLL,
+            ActionType.LAUNCH_APP,
+        ),
+    )
+    client_launch = GeminiClient(
+        settings=settings_launch,
+        budget_limiter=limiter,
+        client_factory=lambda *a: fake_sdk,
+    )
+    schema_launch = client_launch._build_response_schema().model_dump(exclude_none=True)
+    _assert_schema_ordering_consistent(schema_launch)
+    launch_cmd_node = schema_launch["properties"]["commands"]["items"]
+    props_launch = launch_cmd_node["properties"]
+    assert props_launch["action"]["enum"] == [
+        "click",
+        "double_click",
+        "type",
+        "press_key",
+        "scroll",
+        "launch_app",
+    ]
+    assert "wait_ms" not in props_launch
+    assert "wait_ms" not in launch_cmd_node["property_ordering"]
+    assert props_launch["app_id"]["nullable"] is True
+    assert props_launch["app_id"]["enum"] == ["chrome", "notepad", "calculator"]
+    assert "app_id" in launch_cmd_node["property_ordering"]
+    assert launch_cmd_node["required"] == ["action", "reasoning_summary"]
+    await client_launch.close()
+
+    # With both wait and launch_app enabled, all fields remain in original relative order.
+    settings_all = _ai_settings(
+        allowed_actions=(
+            ActionType.CLICK,
+            ActionType.TYPE,
+            ActionType.WAIT,
+            ActionType.LAUNCH_APP,
+        ),
+    )
+    client_all = GeminiClient(
+        settings=settings_all,
+        budget_limiter=limiter,
+        client_factory=lambda *a: fake_sdk,
+    )
+    schema_all = client_all._build_response_schema().model_dump(exclude_none=True)
+    _assert_schema_ordering_consistent(schema_all)
+    all_cmd_node = schema_all["properties"]["commands"]["items"]
+    assert "wait_ms" in all_cmd_node["properties"]
+    assert "wait_ms" in all_cmd_node["property_ordering"]
+    assert "app_id" in all_cmd_node["properties"]
+    assert "app_id" in all_cmd_node["property_ordering"]
+    assert schema_all["properties"]["commands"]["items"]["properties"]["coordinates"][
+        "property_ordering"
+    ] == ["x", "y"]
+    await client_all.close()

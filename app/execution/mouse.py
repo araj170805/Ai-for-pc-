@@ -128,6 +128,7 @@ class MouseExecutor:
         *,
         current_intent_version: int,
         screen_dimensions: tuple[int, int] | None,
+        image_dimensions: tuple[int, int] | None = None,
         emergency_stopped: bool = False,
         confirmed: bool = False,
         dry_run: bool = False,
@@ -135,6 +136,7 @@ class MouseExecutor:
         topology: MonitorTopologySnapshot | None = None,
         previous_topology: MonitorTopologySnapshot | None = None,
         allow_mixed_dpi: bool = False,
+        validation_now: float | None = None,
     ) -> tuple[int | None, int | None]:
         """Validate and dispatch a mouse command on the automation worker."""
         if command.action not in self.SUPPORTED_ACTIONS:
@@ -144,7 +146,9 @@ class MouseExecutor:
             command=command,
             current_intent_version=current_intent_version,
             screen_dimensions=screen_dimensions,
+            image_dimensions=image_dimensions,
             emergency_stopped=emergency_stopped,
+            now=validation_now,
             confirmed=confirmed,
             dry_run=dry_run,
             monitor_geometry=monitor_geometry,

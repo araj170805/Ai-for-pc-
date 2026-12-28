@@ -407,3 +407,39 @@ def test_zero_threshold_does_not_publish_unchanged_zero_diff_frame() -> None:
     observer = ScreenObserver(settings=settings)
     assert observer.classify_change(0.0) == ChangeLevel.UNCHANGED
     assert observer.should_publish_frame(0.0) is False
+
+
+@pytest.mark.unit
+async def test_resolution_change_updates_active_monitor_and_close_resets_baseline() -> None:
+    """Resolution shift updates active_monitor/metrics and close() resets diff state."""
+    from app.monitoring.metrics import MetricsCollector
+
+    frame_small = _solid_bgra(320, 180, 90)
+    frame_big = _solid_bgra(640, 360, 90)
+    fake_mss_1 = _FakeMSS(
+        monitors=[
+            {"left": 0, "top": 0, "width": 320, "height": 180},
+            {"left": 0, "top": 0, "width": 320, "height": 180},
+        ],
+        frames=[frame_small, frame_big],
+    )
+    settings = AppSettings(_env_file=None, screen_monitor_index=1)
+    metrics = MetricsCollector(enabled=True)
+    observer = ScreenObserver(settings=settings, metrics=metrics, mss_factory=lambda: fake_mss_1)
+
+    await observer.initialize()
+    f1 = await observer.capture_once(publish=True)
+    assert f1.image_bytes != b""
+    assert observer.active_monitor is not None
+    assert (observer.active_monitor.width, observer.active_monitor.height) == (320, 180)
+
+    f2 = await observer.capture_once(publish=True)
+    assert (f2.width, f2.height) == (640, 360)
+    assert observer.active_monitor is not None
+    assert (observer.active_monitor.width, observer.active_monitor.height) == (640, 360)
+    assert metrics.get_counter("screen_resolution_changes") == 1
+
+    await observer.close()
+    assert observer._prev_gray_small is None
+    assert observer._prev_gray_hash is None
+    assert observer._prev_frame_size is None

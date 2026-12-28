@@ -8,41 +8,58 @@ import io
 import json
 import logging
 import random
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
 
-from app.core.config import AppSettings
+from app.core.config import ActionType, AppSettings
 from app.core.events import ScreenFrame
 from app.core.state import ActiveIntent, SessionBudgetLimiter
 from app.intelligence.commands import (
+    AllowedAppId,
     BatchStatus,
     CommandBatch,
     GeminiStructuredOutput,
+    extract_expected_target_process,
 )
 from app.intelligence.intent import IntentManager
-from app.monitoring.logger import redact_text
+from app.monitoring.logger import REDACTED_PLACEHOLDER, redact_text
 from app.monitoring.metrics import MetricsCollector
 
 if TYPE_CHECKING:
     from app.perception.privacy import PrivacyGate
 
-_SYSTEM_INSTRUCTION = (
-    "You are SkyPilot AI's desktop planning module for Windows 11. "
-    "Given the current desktop screenshot, the user's instruction, and optional context, "
-    "return a JSON CommandBatch matching the provided schema. "
-    "Only emit safe UI actions from: click, double_click, type, press_key, scroll, wait. "
-    "Never emit shell commands, file paths to execute, or Python code. "
-    "Coordinates must be pixel coordinates within the visible screenshot. "
-    "If the goal is already satisfied, return status='no_op' with an empty commands list. "
-    "If the instruction is ambiguous, return status='needs_clarification' with commands=[]."
-)
+
+def build_gemini_system_instruction(allowed_actions: tuple[ActionType, ...]) -> str:
+    """Build Gemini's system instruction strictly from the configured allowed actions."""
+    allowed_csv = ", ".join(action.value for action in allowed_actions)
+    launch_guidance = ""
+    if ActionType.LAUNCH_APP in allowed_actions:
+        app_ids = ", ".join(item.value for item in AllowedAppId)
+        launch_guidance = (
+            f"When launching an approved application, use action='launch_app' with app_id from: "
+            f"{app_ids} (never use Start Menu keyboard macros). "
+        )
+    return (
+        "You are SkyPilot AI's desktop planning module for Windows 11. "
+        "Given the current desktop screenshot, the user's instruction, and optional context, "
+        "return a JSON CommandBatch matching the provided schema. "
+        f"Only emit safe UI actions from: {allowed_csv}. "
+        f"{launch_guidance}"
+        "Never emit shell commands, file paths to execute, or Python code. "
+        "Coordinates must be pixel coordinates in the attached image pixel space "
+        "(0 <= x < attached_width, 0 <= y < attached_height). "
+        "Do not rescale coordinates to any other screen resolution. "
+        "If the goal is already satisfied, return status='no_op' with an empty commands list. "
+        "If the instruction is ambiguous, return status='needs_clarification' with commands=[]."
+    )
 
 
 class GeminiErrorCategory(StrEnum):
@@ -93,10 +110,12 @@ class GeminiApiError(GeminiError):
         *,
         category: GeminiErrorCategory,
         status_code: int | None = None,
+        request_id: str | None = None,
     ) -> None:
         super().__init__(message)
         self.category = category
         self.status_code = status_code
+        self.request_id = request_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +129,9 @@ class PreparedImage:
     compressed_size_bytes: int
     sha256_hash: str
     reencoded: bool
+    image_format: str = "jpeg"
+    original_width: int = 0
+    original_height: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +150,7 @@ class GeminiResponse:
     preprocessing_latency_ms: float = 0.0
     is_stale: bool = False
     attempts: int = 1
+    image_diagnostics: dict[str, Any] = field(default_factory=dict)
 
 
 def classify_gemini_error(exc: Exception) -> GeminiErrorCategory:
@@ -234,6 +257,11 @@ def prepare_screen_frame_for_api(
     )
     with Image.open(io.BytesIO(compressed)) as prepared_img:
         out_w, out_h = prepared_img.size
+        out_fmt = (prepared_img.format or "JPEG").lower()
+    if out_w <= 0 or out_h <= 0:
+        raise MalformedScreenshotError(
+            f"Prepared screenshot frame {frame.frame_id} invalid size {out_w}x{out_h}."
+        )
 
     return PreparedImage(
         jpeg_bytes=compressed,
@@ -243,6 +271,9 @@ def prepare_screen_frame_for_api(
         compressed_size_bytes=len(compressed),
         sha256_hash=hashlib.sha256(compressed).hexdigest(),
         reencoded=(compressed is not frame.image_bytes),
+        image_format=out_fmt,
+        original_width=frame.width,
+        original_height=frame.height,
     )
 
 
@@ -399,8 +430,13 @@ class GeminiClient:
     ) -> str:
         lines = [
             f"User instruction: {intent.instruction.strip()}",
-            f"Original screen resolution: {frame.width}x{frame.height}",
             f"Attached image resolution: {prepared.width}x{prepared.height}",
+            f"Original screen resolution: {frame.width}x{frame.height}",
+            (
+                f"Coordinate space: return pixel coordinates in the attached image "
+                f"pixel space (0 <= x < {prepared.width}, 0 <= y < {prepared.height}). "
+                "Do not rescale coordinates to the original screen resolution."
+            ),
             f"Allowed actions: {', '.join(a.value for a in self.settings.allowed_actions)}",
         ]
         if context:
@@ -412,24 +448,45 @@ class GeminiClient:
         return "\n".join(lines)
 
     def _build_response_schema(self) -> Any:
-        """Build a Gemini-compatible Schema omitting unsupported additional_properties."""
+        """Build a Gemini-compatible Schema synchronized strictly with allowed_actions."""
         from google.genai import _transformers, types
 
         raw_schema = _transformers.t_schema(None, GeminiStructuredOutput)
         if not isinstance(raw_schema, types.Schema):
             return GeminiStructuredOutput
         data = raw_schema.model_dump(exclude_none=True)
+        allowed_values = [action.value for action in self.settings.allowed_actions]
 
-        def _strip_additional_properties(node: object) -> None:
+        def _sync_and_strip(node: object) -> None:
             if isinstance(node, dict):
                 node.pop("additional_properties", None)
+                props = node.get("properties")
+                if isinstance(props, dict):
+                    if "action" in props:
+                        action_node = props["action"]
+                        if isinstance(action_node, dict) and "enum" in action_node:
+                            action_node["enum"] = list(allowed_values)
+                        if ActionType.WAIT not in self.settings.allowed_actions:
+                            props.pop("wait_ms", None)
+                        if ActionType.LAUNCH_APP not in self.settings.allowed_actions:
+                            props.pop("app_id", None)
+                    for order_key in ("property_ordering", "propertyOrdering"):
+                        ordering = node.get(order_key)
+                        if isinstance(ordering, list):
+                            filtered_ordering = [
+                                field_name for field_name in ordering if field_name in props
+                            ]
+                            if filtered_ordering:
+                                node[order_key] = filtered_ordering
+                            else:
+                                node.pop(order_key, None)
                 for val in node.values():
-                    _strip_additional_properties(val)
+                    _sync_and_strip(val)
             elif isinstance(node, list):
                 for item in node:
-                    _strip_additional_properties(item)
+                    _sync_and_strip(item)
 
-        _strip_additional_properties(data)
+        _sync_and_strip(data)
         return types.Schema.model_validate(data)
 
     async def _invoke_sdk_once(
@@ -446,7 +503,7 @@ class GeminiClient:
             mime_type="image/jpeg",
         )
         config = types.GenerateContentConfig(
-            system_instruction=_SYSTEM_INSTRUCTION,
+            system_instruction=build_gemini_system_instruction(self.settings.allowed_actions),
             temperature=0.1,
             response_mime_type="application/json",
             response_schema=self._build_response_schema(),
@@ -461,8 +518,13 @@ class GeminiClient:
         )
 
     def _sanitize_error_text(self, exc: Exception) -> str:
-        return redact_text(
+        raw = re.sub(
+            r"(?i)\bbearer\s+([^\s,;\"']+)",
+            f"Bearer {REDACTED_PLACEHOLDER}",
             f"{type(exc).__name__}: {exc}",
+        )
+        return redact_text(
+            raw,
             secrets=self.settings.secret_values(),
         )
 
@@ -521,6 +583,8 @@ class GeminiClient:
                 "AI inference blocked by budget guard: session_budget_exhausted"
             )
 
+        request_id = uuid.uuid4().hex
+        frame_age_ms = round(frame.age_ms(), 2)
         prep_start_ns = time.perf_counter_ns()
         prepared = prepare_screen_frame_for_api(
             frame,
@@ -530,6 +594,24 @@ class GeminiClient:
         prep_ms = (time.perf_counter_ns() - prep_start_ns) / 1_000_000.0
         if self.metrics:
             self.metrics.record_latency_ms("gemini_image_prep", prep_ms)
+
+        expected_target = extract_expected_target_process(intent.instruction)
+        image_diagnostics: dict[str, Any] = {
+            "request_id": request_id,
+            "frame_id": frame.frame_id,
+            "monitor_index": frame.monitor_index,
+            "captured_at_monotonic": round(frame.captured_at_monotonic, 6),
+            "captured_at_ns": frame.captured_at_ns,
+            "frame_age_ms": frame_age_ms,
+            "original_dimensions": f"{frame.width}x{frame.height}",
+            "resized_dimensions": f"{prepared.width}x{prepared.height}",
+            "source_image_dimensions": (prepared.width, prepared.height),
+            "original_screen_dimensions": (frame.width, frame.height),
+            "expected_target_process": expected_target,
+            "encoded_bytes": prepared.compressed_size_bytes,
+            "image_format": prepared.image_format,
+            "preprocessing_ms": round(prep_ms, 3),
+        }
 
         normalized_instruction = " ".join(intent.instruction.strip().split()).lower()
         upload_signature = (prepared.sha256_hash, normalized_instruction, intent.version)
@@ -549,6 +631,20 @@ class GeminiClient:
                 self.metrics.increment("ai_requests_blocked_budget")
             raise GeminiInferenceBlockedError(f"AI inference blocked by budget guard: {reason}")
 
+        self.logger.info(
+            "Submitting multimodal inference request_id=%s frame_id=%d mon=%d "
+            "age_ms=%.2f orig=%s resized=%s bytes=%d fmt=%s prep_ms=%.2f",
+            request_id,
+            frame.frame_id,
+            frame.monitor_index,
+            frame_age_ms,
+            image_diagnostics["original_dimensions"],
+            image_diagnostics["resized_dimensions"],
+            prepared.compressed_size_bytes,
+            prepared.image_format,
+            prep_ms,
+        )
+
         client = self._get_or_create_client()
         prompt_text = self._build_prompt_text(
             intent=intent,
@@ -556,7 +652,6 @@ class GeminiClient:
             prepared=prepared,
             context=context,
         )
-        request_id = uuid.uuid4().hex
         max_attempts = 1 + self.settings.ai_max_retries
         attempts_made = 0
         raw_response: Any | None = None
@@ -597,6 +692,7 @@ class GeminiClient:
                         f"Gemini API request failed ({category.value}): {safe_detail}",
                         category=category,
                         status_code=(status_code if isinstance(status_code, int) else None),
+                        request_id=request_id,
                     ) from None
 
                 delay = self.settings.ai_retry_base_delay_seconds * (2**attempt_idx)
@@ -657,12 +753,16 @@ class GeminiClient:
                 preprocessing_latency_ms=prep_ms,
                 is_stale=True,
                 attempts=attempts_made,
+                image_diagnostics=image_diagnostics,
             )
 
         batch = CommandBatch.from_model_output(
             structured,
             request_id=request_id,
             intent_version=intent.version,
+            source_image_dimensions=(prepared.width, prepared.height),
+            original_screen_dimensions=(frame.width, frame.height),
+            expected_target_process=expected_target,
         )
         self._last_uploaded_signature = upload_signature
         if self.metrics:
@@ -681,12 +781,14 @@ class GeminiClient:
             preprocessing_latency_ms=prep_ms,
             is_stale=False,
             attempts=attempts_made,
+            image_diagnostics=image_diagnostics,
         )
 
     async def close(self) -> None:
         """Close the lazily initialized Gemini SDK client if present."""
         client = self._client
         self._client = None
+        self._last_uploaded_signature = None
         if client is not None and hasattr(client, "close"):
             close_res = client.close()
             if asyncio.iscoroutine(close_res):

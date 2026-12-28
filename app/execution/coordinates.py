@@ -271,16 +271,18 @@ class CoordinateMapper:
         x: int,
         y: int,
         screen_dimensions: tuple[int, int] | None,
+        image_dimensions: tuple[int, int] | None = None,
         monitor_geometry: MonitorGeometry | None = None,
         topology: MonitorTopologySnapshot | None = None,
         previous_topology: MonitorTopologySnapshot | None = None,
         allow_mixed_dpi: bool = False,
     ) -> MappedCoordinates:
-        """Validate source bounds and map to target display space safely.
+        """Validate image/source bounds and map deterministically to target display space.
 
-        Rejects coordinates if ``screen_dimensions`` is unknown, out of bounds,
-        topology changed since planning, mixed-DPI is unsafe, or non-uniform
-        aspect/DPI scaling makes the target position uncertain.
+        Rejects coordinates if ``screen_dimensions`` is unknown, ``image_dimensions``
+        are invalid, coordinates are out of bounds, topology changed since planning,
+        mixed-DPI is unsafe, or non-uniform aspect/DPI scaling makes the target
+        position uncertain.
         """
         if screen_dimensions is None:
             raise CoordinateMappingError(
@@ -295,9 +297,28 @@ class CoordinateMapper:
                 reason="uncertain_coordinate_mapping",
             )
 
-        if not (0 <= x < src_w and 0 <= y < src_h):
+        if image_dimensions is not None:
+            img_w, img_h = image_dimensions
+            if img_w <= 0 or img_h <= 0:
+                raise CoordinateMappingError(
+                    f"Invalid model image dimensions {img_w}x{img_h}.",
+                    reason="uncertain_coordinate_mapping",
+                )
+            img_scale_x = src_w / float(img_w)
+            img_scale_y = src_h / float(img_h)
+            if abs(img_scale_x - img_scale_y) > self._scale_tolerance:
+                raise CoordinateMappingError(
+                    f"Image-to-screen aspect mismatch ({img_w}x{img_h} -> {src_w}x{src_h}); "
+                    "rejecting uncertain coordinate mapping.",
+                    reason="uncertain_coordinate_mapping",
+                )
+            input_w, input_h = img_w, img_h
+        else:
+            input_w, input_h = src_w, src_h
+
+        if not (0 <= x < input_w and 0 <= y < input_h):
             raise CoordinateMappingError(
-                f"Coordinates ({x}, {y}) outside source bounds {src_w}x{src_h}.",
+                f"Coordinates ({x}, {y}) outside source bounds {input_w}x{input_h}.",
                 reason="coordinates_out_of_bounds",
             )
 
@@ -318,7 +339,20 @@ class CoordinateMapper:
             )
 
         if monitor_geometry is None:
-            return MappedCoordinates(x=x, y=y, source_x=x, source_y=y)
+            if (input_w, input_h) == (src_w, src_h):
+                return MappedCoordinates(x=x, y=y, source_x=x, source_y=y)
+            scale_x = src_w / float(input_w)
+            scale_y = src_h / float(input_h)
+            mapped_x = min(round(x * scale_x), src_w - 1)
+            mapped_y = min(round(y * scale_y), src_h - 1)
+            return MappedCoordinates(
+                x=mapped_x,
+                y=mapped_y,
+                source_x=x,
+                source_y=y,
+                scale_x=scale_x,
+                scale_y=scale_y,
+            )
 
         if monitor_geometry.width <= 0 or monitor_geometry.height <= 0:
             raise CoordinateMappingError(
@@ -344,8 +378,8 @@ class CoordinateMapper:
                 reason="uncertain_coordinate_mapping",
             )
 
-        scale_x = target_w / float(src_w)
-        scale_y = target_h / float(src_h)
+        scale_x = target_w / float(input_w)
+        scale_y = target_h / float(input_h)
         if abs(scale_x - scale_y) > self._scale_tolerance:
             raise CoordinateMappingError(
                 f"Non-uniform DPI/aspect scaling (scale_x={scale_x:.4f}, scale_y={scale_y:.4f}); "
@@ -353,8 +387,8 @@ class CoordinateMapper:
                 reason="uncertain_coordinate_mapping",
             )
 
-        local_x = round(x * scale_x)
-        local_y = round(y * scale_y)
+        local_x = min(round(x * scale_x), target_w - 1)
+        local_y = min(round(y * scale_y), target_h - 1)
         if not (0 <= local_x < target_w and 0 <= local_y < target_h):
             raise CoordinateMappingError(
                 f"Mapped coordinates ({local_x}, {local_y}) exceed target {target_w}x{target_h}.",

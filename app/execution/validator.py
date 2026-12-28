@@ -13,7 +13,11 @@ from app.execution.coordinates import (
     MonitorGeometry,
     MonitorTopologySnapshot,
 )
-from app.intelligence.commands import ComputerCommand, validate_key_specification
+from app.intelligence.commands import (
+    ComputerCommand,
+    validate_key_specification,
+    validate_symbolic_app_id,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +48,7 @@ class ActionValidator:
         command: ComputerCommand,
         current_intent_version: int,
         screen_dimensions: tuple[int, int] | None,
+        image_dimensions: tuple[int, int] | None = None,
         emergency_stopped: bool = False,
         now: float | None = None,
         confirmed: bool = False,
@@ -76,7 +81,9 @@ class ActionValidator:
             return ValidationResult(is_valid=False, rejection_reason="command_expired")
 
         mapped: MappedCoordinates | None = None
-        if command.action in (ActionType.CLICK, ActionType.DOUBLE_CLICK):
+        if command.action in (ActionType.CLICK, ActionType.DOUBLE_CLICK) or (
+            command.action == ActionType.SCROLL and (command.x is not None or command.y is not None)
+        ):
             if command.x is None or command.y is None:
                 return ValidationResult(is_valid=False, rejection_reason="missing_coordinates")
             try:
@@ -84,6 +91,7 @@ class ActionValidator:
                     x=command.x,
                     y=command.y,
                     screen_dimensions=screen_dimensions,
+                    image_dimensions=image_dimensions,
                     monitor_geometry=monitor_geometry,
                     topology=topology,
                     previous_topology=previous_topology,
@@ -119,6 +127,14 @@ class ActionValidator:
             command.wait_ms is None or not (50 <= command.wait_ms <= 10000)
         ):
             return ValidationResult(is_valid=False, rejection_reason="invalid_wait_duration")
+
+        if command.action == ActionType.LAUNCH_APP:
+            if not command.app_id:
+                return ValidationResult(is_valid=False, rejection_reason="missing_app_id")
+            try:
+                validate_symbolic_app_id(command.app_id)
+            except ValueError:
+                return ValidationResult(is_valid=False, rejection_reason="unknown_app_identifier")
 
         needs_confirmation = (
             self.settings.require_action_confirmation or command.requires_confirmation

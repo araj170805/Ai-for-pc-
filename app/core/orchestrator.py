@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import time
+from collections.abc import Callable
 from typing import Any
 
-from app.core.config import AppSettings
+from app.core.config import ActionType, AppSettings
 from app.core.events import (
     AgentEvent,
     AsyncEventBus,
@@ -30,6 +32,7 @@ from app.execution.coordinates import (
     WindowsMonitorDiscovery,
 )
 from app.execution.emergency import EmergencyStopController
+from app.execution.results import OutcomeVerificationResult, VerificationStatus
 from app.intelligence.commands import BatchStatus, CommandBatch, ComputerCommand
 from app.intelligence.gemini import (
     EmptyInstructionError,
@@ -44,7 +47,7 @@ from app.intelligence.gemini import (
 )
 from app.intelligence.intent import IntentManager
 from app.monitoring.audit import AuditLogger
-from app.monitoring.logger import redact_text
+from app.monitoring.logger import REDACTED_PLACEHOLDER, redact_text
 from app.monitoring.metrics import MetricsCollector
 from app.perception.audio import (
     AudioCaptureError,
@@ -52,8 +55,19 @@ from app.perception.audio import (
     AudioTranscriptionError,
     VoiceListener,
 )
-from app.perception.privacy import PrivacyDecision, PrivacyGate
+from app.perception.privacy import (
+    PrivacyDecision,
+    PrivacyGate,
+    WindowTextObservation,
+    inspect_win32_foreground_text,
+    target_process_matches,
+)
 from app.perception.screen import ScreenCaptureError, ScreenObserver
+
+_EXPLANATION_SECRET_RE = re.compile(
+    r"(?i)\b(password|passcode|passphrase|secret|token|credential|otp|pin|authorization|x-goog-api-key|api_key)\b\s*[:=]\s*([^\s,;\"']+)"
+)
+_BEARER_SECRET_RE = re.compile(r"(?i)\bbearer\s+([^\s,;\"']+)")
 
 
 class Orchestrator:
@@ -78,6 +92,7 @@ class Orchestrator:
         monitor_discovery: WindowsMonitorDiscovery | None = None,
         allow_mixed_dpi: bool = False,
         audit_logger: AuditLogger | None = None,
+        text_inspector: Callable[[], WindowTextObservation] | None = None,
     ) -> None:
         self.settings = settings
         self.logger = logger or logging.getLogger("skypilot.orchestrator")
@@ -154,6 +169,9 @@ class Orchestrator:
         self._baseline_topology: MonitorTopologySnapshot | None = None
         self._privacy_paused = False
         self._privacy_verified_frame_id: int | None = None
+        self._text_inspector: Callable[[], WindowTextObservation] = (
+            text_inspector or inspect_win32_foreground_text
+        )
 
         self.execution_controller = execution_controller or ExecutionController(
             settings=settings,
@@ -194,6 +212,9 @@ class Orchestrator:
             "session_budget_exhausted" if self._inference_budget_exhausted else None
         )
         self._inference_failure_reason: str | None = None
+        self._last_inference_status: str | None = None
+        self._last_inference_ms: float | None = None
+        self._audited_failed_request_ids: set[str] = set()
 
     @property
     def is_running(self) -> bool:
@@ -263,6 +284,26 @@ class Orchestrator:
     def _sanitize(self, text: str) -> str:
         return redact_text(text, secrets=self.settings.secret_values())
 
+    def _sanitize_explanation(self, text: str | None, *, max_length: int = 240) -> str:
+        """Sanitize and bound model explanations for safe console and audit output."""
+        if not text:
+            return ""
+        collapsed = " ".join(str(text).split())
+        if not collapsed:
+            return ""
+        redacted = _BEARER_SECRET_RE.sub(
+            f"Bearer {REDACTED_PLACEHOLDER}",
+            collapsed,
+        )
+        redacted = self._sanitize(redacted)
+        redacted = _EXPLANATION_SECRET_RE.sub(
+            lambda match: f"{match.group(1)}={REDACTED_PLACEHOLDER}",
+            redacted,
+        )
+        if len(redacted) > max_length:
+            return f"{redacted[: max_length - 3].rstrip()}..."
+        return redacted
+
     def _on_emergency_triggered(self, reason: str) -> None:
         """Thread-safe emergency callback ensuring hotkey stops wake loops distinctly."""
         self._emergency_triggered = True
@@ -287,15 +328,41 @@ class Orchestrator:
         verified: bool,
         intent_version: int | None = None,
         frame_id: int | None = None,
+        verification_result: OutcomeVerificationResult | None = None,
     ) -> None:
-        """Record post-execution visual verification status in the session audit log."""
+        """Record post-execution outcome verification status and timing in the audit log."""
+        details: dict[str, Any] = {"frame_id": frame_id}
+        if verification_result is not None:
+            details.update(
+                {
+                    "verification_status": verification_result.status.value,
+                    "verification_method": verification_result.method,
+                    "verification_ms": round(verification_result.verification_ms, 3),
+                    "screen_capture_wait_ms": round(verification_result.screen_capture_wait_ms, 3),
+                    "baseline_frame_id": verification_result.baseline_frame_id,
+                    "screen_changed": verification_result.screen_changed,
+                    "expected_content_requested": verification_result.expected_content_requested,
+                }
+            )
+            if verification_result.expected_target_process:
+                details["expected_target_process"] = verification_result.expected_target_process
+            if verification_result.actual_target_process:
+                details["actual_target_process"] = verification_result.actual_target_process
+            if verification_result.captured_at_monotonic is not None:
+                details["captured_at_monotonic"] = round(
+                    verification_result.captured_at_monotonic, 6
+                )
+            if verification_result.reason:
+                details["reason"] = verification_result.reason
+                if not verified:
+                    details["failure_reason"] = verification_result.reason
         self.audit_logger.record(
             "outcome_verification",
             intent_version=(
                 intent_version if intent_version is not None else self.state.intent_version
             ),
             outcome_verified=verified,
-            details={"frame_id": frame_id},
+            details=details,
         )
 
     async def start_dry_run(self) -> None:
@@ -354,6 +421,9 @@ class Orchestrator:
         self._emergency_event_published = False
         self._privacy_paused = False
         self._privacy_verified_frame_id = None
+        self._awaiting_first_frame_version = None
+        self._last_inference_status = None
+        self._last_inference_ms = None
         self.execution_controller._is_shutting_down = False
         if self.budget_limiter.is_session_budget_exhausted:
             self._latch_inference_budget_exhausted()
@@ -467,6 +537,9 @@ class Orchestrator:
             self.frame_buffer.clear()
             self.inference_queue.clear()
             self.batch_queue.clear()
+            await self.state.clear_screen_frame()
+            self._privacy_verified_frame_id = None
+            self._awaiting_first_frame_version = None
 
             is_emergency = (
                 self._emergency_triggered
@@ -637,34 +710,282 @@ class Orchestrator:
         previous_frame_id: int | None,
         previous_image_hash: str | None,
         timeout_seconds: float = 2.0,
+        min_captured_at_monotonic: float | None = None,
     ) -> tuple[bool, ScreenFrame | None]:
-        """Wait briefly for a newer non-blocked ScreenFrame and report visual change."""
+        """Wait briefly for a newer non-blocked post-action frame and report visual change."""
         deadline = time.perf_counter() + max(0.05, timeout_seconds)
-        latest = self.state.latest_screen_frame
-        if (
-            latest is not None
-            and (previous_frame_id is None or latest.frame_id > previous_frame_id)
-            and (previous_image_hash is None or latest.image_hash != previous_image_hash)
-        ):
-            return True, latest
 
+        def _is_changed(candidate: ScreenFrame | None) -> bool:
+            if candidate is None:
+                return False
+            if candidate.privacy_checked and not candidate.privacy_allowed:
+                return False
+            if previous_frame_id is not None and candidate.frame_id <= previous_frame_id:
+                return False
+            if (
+                min_captured_at_monotonic is not None
+                and candidate.captured_at_monotonic <= min_captured_at_monotonic
+            ):
+                return False
+            return not (
+                previous_image_hash is not None and candidate.image_hash == previous_image_hash
+            )
+
+        if not self._check_privacy().allowed:
+            return False, None
+
+        latest = self.state.latest_screen_frame
+        if _is_changed(latest):
+            return True, latest
+        obs_latest = self.screen_observer.latest_frame
+        if _is_changed(obs_latest):
+            return True, obs_latest
+
+        capture_attempted = False
         while time.perf_counter() < deadline and not self._stop_event.is_set():
             self.state.frame_updated_event.clear()
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 break
-            try:
-                await asyncio.wait_for(self.state.frame_updated_event.wait(), timeout=remaining)
-            except TimeoutError:
-                break
+            wait_step = min(remaining, 0.15)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.state.frame_updated_event.wait(), timeout=wait_step)
+            if not self._check_privacy().allowed:
+                return False, None
             latest = self.state.latest_screen_frame
-            if latest is None:
-                continue
-            if (previous_frame_id is None or latest.frame_id > previous_frame_id) and (
-                previous_image_hash is None or latest.image_hash != previous_image_hash
-            ):
+            if _is_changed(latest):
                 return True, latest
-        return False, self.state.latest_screen_frame
+            obs_latest = self.screen_observer.latest_frame
+            if _is_changed(obs_latest):
+                return True, obs_latest
+            if (
+                self._enable_screen_loop
+                and not capture_attempted
+                and not self._stop_event.is_set()
+                and (
+                    min_captured_at_monotonic is None
+                    or time.perf_counter() > min_captured_at_monotonic
+                )
+            ):
+                capture_attempted = True
+                with contextlib.suppress(ScreenCaptureError):
+                    fresh = await self.screen_observer.capture_once(
+                        publish=False,
+                        force_encode=False,
+                    )
+                    if _is_changed(fresh):
+                        return True, fresh
+
+        if (
+            self._enable_screen_loop
+            and not capture_attempted
+            and not self._stop_event.is_set()
+            and self._check_privacy().allowed
+            and (
+                min_captured_at_monotonic is None or time.perf_counter() > min_captured_at_monotonic
+            )
+        ):
+            with contextlib.suppress(ScreenCaptureError):
+                fresh = await self.screen_observer.capture_once(publish=False, force_encode=False)
+                if _is_changed(fresh):
+                    return True, fresh
+        return False, None
+
+    async def verify_action_outcome(
+        self,
+        *,
+        previous_frame_id: int | None,
+        previous_image_hash: str | None,
+        min_captured_at_monotonic: float | None,
+        expected_typed_text: str | None = None,
+        expected_target_process: str | None = None,
+        launch_process_verified: bool | None = None,
+        launch_foreground_verified: bool | None = None,
+        timeout_seconds: float = 1.5,
+    ) -> OutcomeVerificationResult:
+        """Verify outcome strictly from post-completion frames and optional local text control."""
+        verify_start_ns = time.perf_counter_ns()
+        expected_content = bool(expected_typed_text)
+        if not self._check_privacy().allowed:
+            elapsed_ms = (time.perf_counter_ns() - verify_start_ns) / 1_000_000.0
+            self.metrics.record_latency_ms("outcome_verification", elapsed_ms)
+            return OutcomeVerificationResult(
+                status=VerificationStatus.UNKNOWN,
+                screen_changed=False,
+                baseline_frame_id=previous_frame_id,
+                verification_ms=elapsed_ms,
+                screen_capture_wait_ms=0.0,
+                method="privacy_gate",
+                reason="privacy_blocked",
+                expected_content_requested=expected_content,
+                expected_target_process=expected_target_process,
+            )
+
+        cap_start_ns = time.perf_counter_ns()
+        changed, post_frame = await self.verify_screen_change_since(
+            previous_frame_id=previous_frame_id,
+            previous_image_hash=previous_image_hash,
+            timeout_seconds=timeout_seconds,
+            min_captured_at_monotonic=min_captured_at_monotonic,
+        )
+        capture_wait_ms = (time.perf_counter_ns() - cap_start_ns) / 1_000_000.0
+        self.metrics.record_latency_ms("screen_capture_wait", capture_wait_ms)
+
+        if not self._check_privacy().allowed:
+            elapsed_ms = (time.perf_counter_ns() - verify_start_ns) / 1_000_000.0
+            self.metrics.record_latency_ms("outcome_verification", elapsed_ms)
+            return OutcomeVerificationResult(
+                status=VerificationStatus.UNKNOWN,
+                screen_changed=False,
+                baseline_frame_id=previous_frame_id,
+                verification_ms=elapsed_ms,
+                screen_capture_wait_ms=capture_wait_ms,
+                method="privacy_gate",
+                reason="privacy_blocked",
+                expected_content_requested=expected_content,
+                expected_target_process=expected_target_process,
+            )
+
+        frame_id = post_frame.frame_id if post_frame is not None else None
+        captured_ts = post_frame.captured_at_monotonic if post_frame is not None else None
+        fg_info = self.privacy_gate._window_inspector()
+        fg_proc = fg_info.process_name if fg_info.is_available and fg_info.process_name else ""
+
+        if expected_typed_text:
+            text_obs = WindowTextObservation(available=False, reason="inspector_error")
+            with contextlib.suppress(Exception):
+                text_obs = await asyncio.to_thread(self._text_inspector)
+            if not self._check_privacy().allowed:
+                text_obs = WindowTextObservation(available=False, reason="privacy_blocked")
+            actual_proc = text_obs.process_name or fg_proc or None
+            if (
+                expected_target_process
+                and actual_proc
+                and not target_process_matches(expected_target_process, actual_proc)
+            ):
+                elapsed_ms = (time.perf_counter_ns() - verify_start_ns) / 1_000_000.0
+                self.metrics.record_latency_ms("outcome_verification", elapsed_ms)
+                return OutcomeVerificationResult(
+                    status=VerificationStatus.FAILED,
+                    screen_changed=changed,
+                    frame_id=frame_id,
+                    baseline_frame_id=previous_frame_id,
+                    captured_at_monotonic=captured_ts,
+                    verification_ms=elapsed_ms,
+                    screen_capture_wait_ms=capture_wait_ms,
+                    method=text_obs.reason or "target_window_guard",
+                    reason="target_window_mismatch",
+                    expected_content_requested=True,
+                    expected_target_process=expected_target_process,
+                    actual_target_process=actual_proc,
+                )
+            if text_obs.available:
+                matched = expected_typed_text in text_obs.text
+                status = (
+                    VerificationStatus.CONTENT_VERIFIED
+                    if matched
+                    else VerificationStatus.CONTENT_MISMATCH
+                )
+                reason = "typed_text_verified" if matched else "expected_text_not_found"
+                elapsed_ms = (time.perf_counter_ns() - verify_start_ns) / 1_000_000.0
+                self.metrics.record_latency_ms("outcome_verification", elapsed_ms)
+                return OutcomeVerificationResult(
+                    status=status,
+                    screen_changed=changed,
+                    frame_id=frame_id,
+                    baseline_frame_id=previous_frame_id,
+                    captured_at_monotonic=captured_ts,
+                    verification_ms=elapsed_ms,
+                    screen_capture_wait_ms=capture_wait_ms,
+                    method=text_obs.reason or "win32_control_text",
+                    reason=reason,
+                    expected_content_requested=True,
+                    expected_target_process=expected_target_process,
+                    actual_target_process=actual_proc,
+                )
+
+        if (
+            launch_process_verified is True
+            and not expected_typed_text
+            and not (
+                launch_foreground_verified
+                or (
+                    fg_proc
+                    and expected_target_process
+                    and target_process_matches(expected_target_process, fg_proc)
+                )
+            )
+        ):
+            elapsed_ms = (time.perf_counter_ns() - verify_start_ns) / 1_000_000.0
+            self.metrics.record_latency_ms("outcome_verification", elapsed_ms)
+            return OutcomeVerificationResult(
+                status=VerificationStatus.UNKNOWN,
+                screen_changed=changed,
+                frame_id=frame_id,
+                baseline_frame_id=previous_frame_id,
+                captured_at_monotonic=captured_ts,
+                verification_ms=elapsed_ms,
+                screen_capture_wait_ms=capture_wait_ms,
+                method="process_launch",
+                reason="launched_process_not_foreground",
+                expected_content_requested=False,
+                expected_target_process=expected_target_process,
+                actual_target_process=fg_proc or None,
+            )
+
+        if (
+            expected_target_process
+            and fg_proc
+            and not target_process_matches(expected_target_process, fg_proc)
+        ):
+            elapsed_ms = (time.perf_counter_ns() - verify_start_ns) / 1_000_000.0
+            self.metrics.record_latency_ms("outcome_verification", elapsed_ms)
+            return OutcomeVerificationResult(
+                status=VerificationStatus.FAILED,
+                screen_changed=changed,
+                frame_id=frame_id,
+                baseline_frame_id=previous_frame_id,
+                captured_at_monotonic=captured_ts,
+                verification_ms=elapsed_ms,
+                screen_capture_wait_ms=capture_wait_ms,
+                method="target_window_guard",
+                reason="target_window_mismatch",
+                expected_content_requested=expected_content,
+                expected_target_process=expected_target_process,
+                actual_target_process=fg_proc,
+            )
+
+        if changed and post_frame is not None:
+            status = VerificationStatus.SCREEN_CHANGED
+            reason = (
+                "screen_changed_text_unverified"
+                if expected_typed_text
+                else "post_execution_screen_changed"
+            )
+        else:
+            status = VerificationStatus.UNKNOWN
+            reason = (
+                "text_verification_unavailable"
+                if expected_typed_text
+                else "no_post_execution_change"
+            )
+
+        elapsed_ms = (time.perf_counter_ns() - verify_start_ns) / 1_000_000.0
+        self.metrics.record_latency_ms("outcome_verification", elapsed_ms)
+        return OutcomeVerificationResult(
+            status=status,
+            screen_changed=changed,
+            frame_id=frame_id,
+            baseline_frame_id=previous_frame_id,
+            captured_at_monotonic=captured_ts,
+            verification_ms=elapsed_ms,
+            screen_capture_wait_ms=capture_wait_ms,
+            method="screen_hash",
+            reason=reason,
+            expected_content_requested=expected_content,
+            expected_target_process=expected_target_process,
+            actual_target_process=fg_proc or None,
+        )
 
     async def _handle_observed_frame(self, frame: ScreenFrame) -> None:
         if self._stop_event.is_set() or self.state.emergency_stop_event.is_set():
@@ -689,6 +1010,30 @@ class Orchestrator:
             return
 
         if frame.change_level == ChangeLevel.SIGNIFICANT or self.state.latest_screen_frame is None:
+            if not frame.image_bytes:
+                if not self._enable_screen_loop:
+                    return
+                refreshed: ScreenFrame | None = None
+                with contextlib.suppress(ScreenCaptureError):
+                    refreshed = await self.screen_observer.capture_once(
+                        publish=False,
+                        force_encode=True,
+                    )
+                if refreshed is None or not refreshed.image_bytes:
+                    return
+                if refreshed.privacy_checked and not refreshed.privacy_allowed:
+                    self._check_privacy()
+                    self.metrics.increment("privacy_frames_blocked")
+                    self._privacy_verified_frame_id = None
+                    await self.state.clear_screen_frame()
+                    return
+                if not self._check_privacy().allowed:
+                    self.metrics.increment("privacy_frames_blocked")
+                    self._privacy_verified_frame_id = None
+                    await self.state.clear_screen_frame()
+                    return
+                frame = refreshed
+
             if (
                 self.monitor_discovery is not None
                 and self._baseline_topology is not None
@@ -841,10 +1186,19 @@ class Orchestrator:
                 self._awaiting_first_frame_version = intent.version
                 continue
 
-            if frame.is_expired(self.settings.frame_max_age_ms):
-                # A static desktop produces UNCHANGED frames that are filtered from
-                # latest_screen_frame; capture one fresh encoded frame on demand instead
-                # of dropping a spoken command just because the screen stayed still.
+            needs_refresh = (
+                not frame.image_bytes
+                or frame.is_expired(self.settings.frame_max_age_ms)
+                or (
+                    request.reason == "user_instruction"
+                    and self._enable_screen_loop
+                    and frame.age_ms() > 250.0
+                )
+            )
+            if needs_refresh:
+                # A static desktop produces UNCHANGED frames (or MINOR sub-threshold diffs)
+                # that are filtered from latest_screen_frame; capture one fresh encoded frame
+                # on demand instead of sending stale pixels or empty image_bytes to Gemini.
                 refreshed: ScreenFrame | None = None
                 if self._enable_screen_loop:
                     with contextlib.suppress(ScreenCaptureError):
@@ -852,19 +1206,25 @@ class Orchestrator:
                             publish=False,
                             force_encode=True,
                         )
-                if refreshed is None or refreshed.is_expired(self.settings.frame_max_age_ms):
+                if refreshed is not None:
+                    if refreshed.privacy_checked and not refreshed.privacy_allowed:
+                        self._check_privacy()
+                        self.metrics.increment("ai_requests_blocked_privacy")
+                        self._privacy_verified_frame_id = None
+                        await self.state.clear_screen_frame()
+                        self._awaiting_first_frame_version = intent.version
+                        continue
+                    if not refreshed.image_bytes or refreshed.is_expired(
+                        self.settings.frame_max_age_ms
+                    ):
+                        self.metrics.increment("ai_requests_blocked_stale_frame")
+                        continue
+                    self._privacy_verified_frame_id = refreshed.frame_id
+                    await self.state.update_screen_frame(refreshed)
+                    frame = refreshed
+                elif not frame.image_bytes or frame.is_expired(self.settings.frame_max_age_ms):
                     self.metrics.increment("ai_requests_blocked_stale_frame")
                     continue
-                if refreshed.privacy_checked and not refreshed.privacy_allowed:
-                    self._check_privacy()
-                    self.metrics.increment("ai_requests_blocked_privacy")
-                    self._privacy_verified_frame_id = None
-                    await self.state.clear_screen_frame()
-                    self._awaiting_first_frame_version = intent.version
-                    continue
-                self._privacy_verified_frame_id = refreshed.frame_id
-                await self.state.update_screen_frame(refreshed)
-                frame = refreshed
 
             if (frame.privacy_checked and not frame.privacy_allowed) or (
                 self._privacy_verified_frame_id != frame.frame_id
@@ -927,8 +1287,37 @@ class Orchestrator:
                 self._inference_failure_reason = safe_err
                 self.logger.warning("INFER error handled safely: %s", safe_err)
                 continue
+            except GeminiApiError as exc:
+                self.metrics.increment("loop_failures")
+                safe_err = self._sanitize_explanation(str(exc), max_length=320)
+                self._inference_failure_reason = safe_err
+                req_id = getattr(exc, "request_id", None)
+                if req_id is None or req_id not in self._audited_failed_request_ids:
+                    if req_id:
+                        self._audited_failed_request_ids.add(req_id)
+                    status_code = getattr(exc, "status_code", None)
+                    cat = getattr(exc, "category", None)
+                    cat_value = cat.value if hasattr(cat, "value") else str(cat or "unknown")
+                    self.audit_logger.record(
+                        "inference_failed",
+                        intent_version=intent.version,
+                        reason=safe_err,
+                        details={
+                            "request_id": req_id,
+                            "session_id": self.audit_logger.session_id,
+                            "model": self.settings.gemini_model,
+                            "status_code": status_code,
+                            "error_category": cat_value,
+                            "error_description": safe_err,
+                        },
+                    )
+                self.logger.warning("INFER error handled safely: %s", safe_err)
+                if self.budget_limiter.is_session_budget_exhausted:
+                    self._latch_inference_budget_exhausted(failure_reason=safe_err)
+                    await self._stop_event.wait()
+                    break
+                continue
             except (
-                GeminiApiError,
                 GeminiResponseParseError,
                 StaleIntentError,
                 MissingScreenshotError,
@@ -961,15 +1350,47 @@ class Orchestrator:
 
             self._inference_failure_reason = None
             self._inference_stop_reason = None
+            status_val = resp.batch.status.value
+            self._last_inference_status = status_val
+            self._last_inference_ms = round(resp.inference_latency_ms, 3)
+            command_count = len(resp.batch.commands)
+            safe_explanation = self._sanitize_explanation(resp.batch.explanation)
+            image_diag = getattr(resp, "image_diagnostics", None) or {}
+            event_payload = {
+                "request_id": resp.request_id,
+                "intent_version": resp.batch.intent_version,
+                "status": status_val,
+                "command_count": command_count,
+                "explanation": safe_explanation,
+                "prompt_tokens": resp.prompt_tokens,
+                "output_tokens": resp.output_tokens,
+                "total_tokens": resp.total_tokens,
+                "inference_ms": self._last_inference_ms,
+            }
+            if image_diag:
+                event_payload["frame_id"] = image_diag.get("frame_id")
+                event_payload["monitor_index"] = image_diag.get("monitor_index")
             self._publish_event(
                 LoopName.INFER,
                 EventType.INFERENCE_COMPLETED,
-                {
-                    "request_id": resp.request_id,
-                    "intent_version": resp.batch.intent_version,
-                    "status": resp.batch.status.value,
-                    "command_count": len(resp.batch.commands),
-                },
+                event_payload,
+            )
+            audit_details = {
+                "request_id": resp.request_id,
+                "status": status_val,
+                "command_count": command_count,
+                "explanation": safe_explanation,
+                "prompt_tokens": resp.prompt_tokens,
+                "output_tokens": resp.output_tokens,
+                "total_tokens": resp.total_tokens,
+                "inference_ms": self._last_inference_ms,
+            }
+            if image_diag:
+                audit_details.update(image_diag)
+            self.audit_logger.record(
+                "inference_completed",
+                intent_version=resp.batch.intent_version,
+                details=audit_details,
             )
 
             if resp.batch.status == BatchStatus.READY and resp.batch.commands:
@@ -1051,6 +1472,10 @@ class Orchestrator:
                 self.metrics.increment("stale_batches_rejected")
                 continue
 
+            pre_exec_frame = self.state.latest_screen_frame or self.screen_observer.latest_frame
+            pre_exec_frame_id = pre_exec_frame.frame_id if pre_exec_frame is not None else None
+            pre_exec_frame_hash = pre_exec_frame.image_hash if pre_exec_frame is not None else None
+
             self._publish_event(
                 LoopName.EXECUTE,
                 EventType.COMMAND_EXECUTION_STARTED,
@@ -1058,6 +1483,9 @@ class Orchestrator:
                     "request_id": batch.request_id,
                     "intent_version": batch.intent_version,
                     "command_count": len(batch.commands),
+                    "actions": [cmd.action.value for cmd in batch.commands],
+                    "pre_exec_frame_id": pre_exec_frame_id,
+                    "pre_exec_frame_hash": pre_exec_frame_hash,
                 },
             )
 
@@ -1155,6 +1583,21 @@ class Orchestrator:
                 )
                 break
 
+            post_exec_snapshot = self.screen_observer.latest_frame or self.state.latest_screen_frame
+            baseline_frame_id = max(
+                pre_exec_frame_id or 0,
+                post_exec_snapshot.frame_id if post_exec_snapshot is not None else 0,
+            )
+            expected_typed_text: str | None = None
+            launch_proc_verified: bool | None = None
+            launch_fg_verified: bool | None = None
+            for res, cmd in zip(report.results, batch.commands, strict=False):
+                if res.status.value == "executed" and cmd.action == ActionType.TYPE and cmd.text:
+                    expected_typed_text = cmd.text
+                if res.status.value == "executed" and cmd.action == ActionType.LAUNCH_APP:
+                    launch_proc_verified = res.launch_process_verified
+                    launch_fg_verified = res.launch_foreground_verified
+
             self._publish_event(
                 LoopName.EXECUTE,
                 EventType.COMMAND_EXECUTION_COMPLETED,
@@ -1171,6 +1614,27 @@ class Orchestrator:
                     "partial_execution": report.partial_execution,
                     "stopped_early": report.stopped_early,
                     "stop_reason": report.stop_reason,
+                    "rejected_details": list(report.rejected_details),
+                    "final_completed_at_monotonic": report.final_executed_completed_at,
+                    "baseline_frame_id": baseline_frame_id if baseline_frame_id > 0 else None,
+                    "pre_exec_frame_hash": pre_exec_frame_hash,
+                    "expected_typed_text": expected_typed_text,
+                    "expected_target_process": batch.expected_target_process,
+                    "launch_process_verified": launch_proc_verified,
+                    "launch_foreground_verified": launch_fg_verified,
+                    "source_image_dimensions": (
+                        list(batch.source_image_dimensions)
+                        if batch.source_image_dimensions is not None
+                        else None
+                    ),
+                    "original_screen_dimensions": (
+                        list(batch.original_screen_dimensions)
+                        if batch.original_screen_dimensions is not None
+                        else None
+                    ),
+                    "confirmation_wait_ms": round(report.confirmation_wait_ms, 3),
+                    "action_dispatch_ms": round(report.action_dispatch_ms, 3),
+                    "action_total_ms": round(report.action_total_ms, 3),
                 },
             )
 
@@ -1192,6 +1656,8 @@ class Orchestrator:
         snap["inference_budget_exhausted"] = self.inference_budget_exhausted
         snap["inference_stop_reason"] = self._inference_stop_reason
         snap["inference_failure_reason"] = self._inference_failure_reason
+        snap["last_inference_status"] = self._last_inference_status
+        snap["last_inference_ms"] = self._last_inference_ms
         snap["session_calls"] = self.budget_limiter.session_calls
         snap["session_budget_limit"] = self.budget_limiter.max_calls_per_session
         snap["emergency_stopped"] = (
